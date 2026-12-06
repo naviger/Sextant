@@ -464,6 +464,15 @@ When implementing features:
 
 ---
 
+# Git, Worktrees, and Deployment
+
+- Use one feature worktree per independently reviewable change. Reuse that worktree for follow-ups and report its branch, commit SHA, and working-tree status.
+- When the user asks for both a merge and deployment, verify the merge on GitHub, fast-forward local `main` when authorized, and deploy from the exact merged commit. Confirm that the running API and UI both report that commit SHA. Report any pending step.
+- Record the exact implementation commit, merge result, checks actually run or skipped, and deployed revision in MemoryGraphMCP. Verify Git and the running stack directly before reporting their state.
+- Before removing a worktree or branch, verify that it has no local edits or unique work. Check patch equivalence or file contents when a squash merge or cherry-pick changed the commit SHA.
+
+---
+
 # MemoryGraph Maintenance Rules
 
 When a significant architectural decision is discovered and no ADR exists:
