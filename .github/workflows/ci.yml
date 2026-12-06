@@ -3,7 +3,10 @@ name: CI
 on:
   pull_request:
   push:
-    branches: [main]
+    branches:
+      - main
+      # Run pre-merge checks against the pushed SHA as well as the PR merge ref.
+      - 'codex/ci-evidence-*'
 
 permissions:
   contents: read
