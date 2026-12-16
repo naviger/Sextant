@@ -1,3 +1,4 @@
+from uuid import UUID
 from pydantic import BaseModel, EmailStr, Field
 from typing import Optional, List, Literal
 from datetime import datetime
@@ -197,6 +198,7 @@ class PlanningCycleSetup(BaseModel):
     participants: list[PlanningCycleParticipantCreate] = Field(default_factory=list)
     open_cycle: bool = False
     expected_updated_at: Optional[datetime] = None
+    request_id: Optional[UUID] = None
 
 
 class PlanningCycleReadinessCheck(BaseModel):

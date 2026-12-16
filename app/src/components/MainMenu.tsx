@@ -21,6 +21,7 @@ const DEFAULT_ADMIN_SUBMENU_ITEMS = [
   { label: 'Users', to: '/administration/users' },
   { label: 'Hierarchies', to: '/administration/hierarchies' },
   { label: 'Strategic Groups', to: '/administration/strategic-groups' },
+  { label: 'Audit trail', to: '/administration/audit' },
 ]
 
 interface MainMenuProps {
