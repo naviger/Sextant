@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react'
 import { MainMenu } from '../components/MainMenu'
 import { LoginButton } from '../components/LoginButton'
 import { TreeView, TreeViewItem } from '../components/TreeView'
+import { OrganizationImportReview } from '../components/OrganizationImportReview'
 import {
   createOrganization,
   createStrategicRelationship,
@@ -10,11 +11,13 @@ import {
   getOrganizations,
   getStrategicRelationships,
   importOrganizations,
+  previewOrganizationImport,
   setOrganizationRoot,
   updateOrganization,
   updateStrategicRelationship,
 } from '../services/api'
 import {
+  OrganizationImportPreview,
   OrganizationImportResult,
   OrganizationResponse,
   StrategicRelationship,
@@ -132,6 +135,8 @@ export const AdministrationHierarchy: React.FC = () => {
     'name,code,description,organization_type,status,strategic_classification,fiscal_responsibility,investment_authority\nCorporate,CORP,Head office,Corporate,active,Strategic,Enterprise Funded,Own\nIndia BU,INDIA,India business unit,Business Unit,active,Hybrid,Profit Center,Approve',
   )
   const [fullReload, setFullReload] = useState(false)
+  const [importPreview, setImportPreview] = useState<OrganizationImportPreview | null>(null)
+  const [importBusy, setImportBusy] = useState(false)
   const [importResult, setImportResult] = useState<OrganizationImportResult | null>(null)
   const [statusMessage, setStatusMessage] = useState<string>('')
   const [error, setError] = useState<string>('')
@@ -301,18 +306,38 @@ export const AdministrationHierarchy: React.FC = () => {
     setModalError('')
   }
 
-  const handleImport = async (event: React.FormEvent) => {
+  const handleImportPreview = async (event: React.FormEvent) => {
     event.preventDefault()
     setError('')
     setStatusMessage('')
-
+    setImportPreview(null)
+    setImportResult(null)
+    setImportBusy(true)
     try {
-      const result = await importOrganizations(csvContent, fullReload)
+      setImportPreview(await previewOrganizationImport(csvContent, fullReload))
+    } catch (failure) {
+      setError(failure instanceof Error ? failure.message : 'Unable to preview the organization import')
+    } finally {
+      setImportBusy(false)
+    }
+  }
+
+  const handleImport = async () => {
+    if (!importPreview || importPreview.errors.length || importBusy) return
+    setError('')
+    setStatusMessage('')
+    setImportBusy(true)
+    try {
+      const result = await importOrganizations(csvContent, fullReload, importPreview.preview_token)
+      setImportPreview(null)
       setImportResult(result)
       setStatusMessage(`Imported ${result.imported} organizations and updated ${result.updated}.`)
       await refreshOrganizations()
-    } catch (importError) {
-      setError(importError instanceof Error ? importError.message : 'Organization import failed')
+    } catch (failure) {
+      setImportPreview(null)
+      setError(failure instanceof Error ? failure.message : 'Organization import failed')
+    } finally {
+      setImportBusy(false)
     }
   }
 
@@ -750,14 +775,15 @@ export const AdministrationHierarchy: React.FC = () => {
             </div>
           </div>
 
-          <form className="mt-6 space-y-4" onSubmit={handleImport}>
+          <form className="mt-6 space-y-4" onSubmit={handleImportPreview}>
             <div>
               <label className="section-kicker mb-2 block" htmlFor="csv-content">CSV Content</label>
               <textarea
                 id="csv-content"
                 className="input-field min-h-[180px]"
                 value={csvContent}
-                onChange={(event) => setCsvContent(event.target.value)}
+                disabled={importBusy}
+                onChange={(event) => { setCsvContent(event.target.value); setImportPreview(null) }}
               />
             </div>
 
@@ -765,27 +791,33 @@ export const AdministrationHierarchy: React.FC = () => {
               <input
                 type="checkbox"
                 checked={fullReload}
-                onChange={(event) => setFullReload(event.target.checked)}
+                disabled={importBusy}
+                onChange={(event) => { setFullReload(event.target.checked); setImportPreview(null) }}
                 className="h-4 w-4 rounded border-slate-300 text-[var(--north-atlantic-blue)] focus:ring-[var(--north-atlantic-blue)]"
               />
               Full reload mode archives organizations not present in the import.
             </label>
 
             <div className="flex flex-wrap gap-3">
-              <button className="button-primary" type="submit">Import organizations</button>
+              <button className="button-primary" type="submit" disabled={importBusy || !csvContent.trim()}>Preview import</button>
               <button
                 className="button-secondary"
                 type="button"
-                onClick={() =>
+                disabled={importBusy}
+                onClick={() => {
+                  setImportPreview(null)
                   setCsvContent(
                     'name,code,description,organization_type,status,strategic_classification,fiscal_responsibility,investment_authority\nCorporate,CORP,Head office,Corporate,active,Strategic,Enterprise Funded,Own\nIndia BU,INDIA,India business unit,Business Unit,active,Hybrid,Profit Center,Approve',
                   )
-                }
+                }}
               >
                 Reset template
               </button>
             </div>
           </form>
+
+          {importBusy && <p role="status" className="mt-4">{importPreview ? 'Applying import…' : 'Preparing preview…'}</p>}
+          {importPreview && <OrganizationImportReview preview={importPreview} busy={importBusy} onApply={handleImport} />}
 
           {importResult && (
             <div className="mt-6 rounded-3xl border border-slate-200 bg-white/80 p-4">

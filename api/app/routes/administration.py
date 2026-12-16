@@ -2,6 +2,9 @@ from datetime import datetime, timezone
 from typing import Any, Optional
 import csv
 import io
+import json
+from collections import defaultdict
+from hashlib import sha256
 import re
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -9,6 +12,7 @@ from pydantic import BaseModel, TypeAdapter
 
 from app.services.alignment_access import AlignmentRole, COLLECTION as ALIGNMENT_ACCESS, assignment_key, assignments, scope_roles
 
+from app.core.config import settings
 from app.core.database import get_db
 from app.core.security import User, get_current_active_user
 from app.schemas import (
@@ -34,6 +38,9 @@ from app.schemas import (
     StrategicThemeUpdate,
     PlanningCycleUpdate,
     OrganizationCreate,
+    OrganizationImportChange,
+    OrganizationImportImpact,
+    OrganizationImportPreview,
     OrganizationImportRequest,
     OrganizationImportResponse,
     OrganizationResponse,
@@ -1164,12 +1171,16 @@ async def create_organization(
     return _organization_from_doc(doc)
 
 
-@router.post("/organizations/import", response_model=OrganizationImportResponse)
-async def import_organizations(
-    payload: OrganizationImportRequest,
-    organizations=Depends(_organization_writer),
-):
-    """Import organization records from CSV content."""
+class _OrganizationSnapshot(dict):
+    """In-memory hierarchy used by the existing parent validation."""
+
+    has = dict.__contains__
+
+
+def _organization_import_plan(payload, before):
+    organizations = _OrganizationSnapshot(before)
+    writes = {}
+    now = datetime.now(timezone.utc).isoformat()
 
     csv_content = payload.csv_content.strip()
     if not csv_content:
@@ -1212,8 +1223,8 @@ async def import_organizations(
             "is_root": str(normalized.get("is_root") or "").strip().lower() in {"1", "true", "yes", "on"},
             "effective_date": normalized.get("effective_date") or None,
             "retirement_date": normalized.get("retirement_date") or None,
-            "created_at": datetime.now(timezone.utc).isoformat(),
-            "updated_at": datetime.now(timezone.utc).isoformat(),
+            "created_at": now,
+            "updated_at": now,
         }
 
         existing = organizations.get(code) if organizations.has(code) else None
@@ -1229,29 +1240,171 @@ async def import_organizations(
             continue
         if existing is not None:
             document["created_at"] = existing.get("created_at", document["created_at"])
-            organizations.update({"_key": code, **existing, **document})
+            document = {**existing, **document}
             updated += 1
         else:
-            organizations.insert(document)
             imported += 1
 
+        writes[code] = organizations[code] = document
         imported_keys.add(code)
 
+    if payload.full_reload and not imported_keys and not errors:
+        errors.append("Full reload requires at least one valid organization row")
     if payload.full_reload and not errors:
-        for item in organizations.all() if hasattr(organizations, "all") else []:
-            key = item.get("_key") or item.get("code")
-            if key and key not in imported_keys:
-                item["status"] = "archived"
-                item["updated_at"] = datetime.now(timezone.utc).isoformat()
-                organizations.update({"_key": key, **item})
+        for key, item in before.items():
+            if key not in imported_keys and _normalize(item.get("status")) != "archived":
+                writes[key] = {**item, "_key": key, "status": "archived", "updated_at": now}
 
-    return OrganizationImportResponse(
+    return writes, OrganizationImportResponse(
         total_rows=total_rows,
         imported=imported,
         updated=updated,
         skipped=skipped,
         errors=errors,
     )
+
+
+def _organization_documents(db, collection_name):
+    if hasattr(db, "has_collection") and not db.has_collection(collection_name):
+        return []
+    return list(db.collection(collection_name).all())
+
+
+def _organization_snapshot(rows):
+    return {key: row for row in rows if (key := row.get("_key") or row.get("code"))}
+
+
+def _organization_import_preview(db, payload, before, writes, result):
+    after = {**before, **writes}
+
+    def label(organization_id, documents):
+        return documents.get(organization_id, {}).get("name") or organization_id
+
+    changes = []
+    affected = set()
+    changed_branches = set()
+    tracked_fields = {"_id", "_rev", "created_at", "updated_at"}
+    for key, proposed in sorted(writes.items()):
+        previous = before.get(key)
+        old_parent = previous.get("parent_organization_id") if previous else None
+        new_parent = proposed.get("parent_organization_id")
+        actions = []
+        if previous is None:
+            actions.append("created")
+        else:
+            if old_parent != new_parent:
+                actions.append("moved")
+            if _normalize(proposed.get("status")) == "archived" and _normalize(previous.get("status")) != "archived":
+                actions.append("archived")
+            if not actions and any(
+                proposed.get(field) != previous.get(field) for field in proposed.keys() - tracked_fields
+            ):
+                actions.append("updated")
+        if not actions:
+            continue
+        changes.append(OrganizationImportChange(
+            id=key, name=label(key, after), actions=actions,
+            previous_parent=label(old_parent, before), next_parent=label(new_parent, after),
+        ))
+        affected.add(key)
+        if "moved" in actions or "archived" in actions:
+            changed_branches.add(key)
+
+    descendants = defaultdict(set)
+    for snapshot in (before, after):
+        for key, row in snapshot.items():
+            descendants[row.get("parent_organization_id")].add(key)
+
+    pending = list(changed_branches)
+    seen = set(changed_branches)
+    while pending:
+        children = descendants[pending.pop()] - seen
+        seen.update(children)
+        pending.extend(children)
+    affected.update(seen)
+
+    users, groups, cycles = defaultdict(set), defaultdict(set), defaultdict(set)
+    if affected:
+        for row in assignments(db):
+            if row.get("organization_id") in affected:
+                users[row["subject_id"]].add(row["organization_id"])
+        for subject, organization_id in settings.ALIGNMENT_ORGANIZATION_ASSIGNMENTS.items():
+            if organization_id in affected:
+                users[subject].add(organization_id)
+        for row in _organization_documents(db, "strategic_group_memberships"):
+            if row.get("organization_id") in affected:
+                groups[row["strategic_group_id"]].add(row["organization_id"])
+        for row in _organization_documents(db, "planning_cycles"):
+            if row.get("owner_organization_id") in affected:
+                cycles[row["_key"]].add(row["owner_organization_id"])
+        for row in _organization_documents(db, "planning_cycle_participants"):
+            if row.get("participant_type") == "organization" and row.get("participant_id") in affected:
+                cycles[row["planning_cycle_id"]].add(row["participant_id"])
+            elif row.get("participant_type") == "strategic_group" and row.get("participant_id") in groups:
+                cycles[row["planning_cycle_id"]].update(groups[row["participant_id"]])
+        for row in _organization_documents(db, "strategic_objectives"):
+            sites = set(row.get("alignment_site_organization_ids") or [])
+            references = affected & (sites | {row.get("owner_organization_id")})
+            if references and row.get("planning_cycle_id"):
+                cycles[row["planning_cycle_id"]].update(references)
+
+    def impacts(records, collection):
+        if not records:
+            return []
+        documents = _organization_snapshot(_organization_documents(db, collection))
+        return [
+            OrganizationImportImpact(
+                id=key,
+                name=next((documents.get(key, {}).get(field) for field in ("display_name", "name", "username")
+                           if documents.get(key, {}).get(field)), key),
+                organizations=sorted({label(org, after) for org in org_ids}),
+            )
+            for key, org_ids in sorted(records.items())
+        ]
+
+    preview = OrganizationImportPreview(
+        **result.model_dump(), changes=changes, users=impacts(users, "users"),
+        groups=impacts(groups, "strategic_groups"), cycles=impacts(cycles, "planning_cycles"), preview_token="",
+    )
+    fingerprint = json.dumps(
+        [payload.csv_content, payload.full_reload, before, preview.model_dump()],
+        sort_keys=True, default=str,
+    )
+    return preview.model_copy(update={"preview_token": sha256(fingerprint.encode()).hexdigest()})
+
+
+@router.post("/organizations/import/preview", response_model=OrganizationImportPreview)
+async def preview_organization_import(
+    payload: OrganizationImportRequest, db=Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
+):
+    """Show import changes and linked records without writing to the database."""
+    _user_can_manage_organization(current_user)
+    before = _organization_snapshot(_organization_documents(db, "organizations"))
+    writes, result = _organization_import_plan(payload, before)
+    return _organization_import_preview(db, payload, before, writes, result)
+
+
+@router.post("/organizations/import", response_model=OrganizationImportResponse)
+async def import_organizations(
+    payload: OrganizationImportRequest, organizations=Depends(_organization_writer), db=Depends(get_db),
+):
+    """Import the reviewed CSV, or handle a legacy import without a preview token."""
+    before = _organization_snapshot(organizations.all())
+    writes, result = _organization_import_plan(payload, before)
+    if payload.preview_token is not None:
+        preview = _organization_import_preview(db, payload, before, writes, result)
+        if preview.preview_token != payload.preview_token:
+            raise HTTPException(status_code=409, detail="Import or organization data changed. Preview the import again.")
+        if result.errors:
+            raise HTTPException(status_code=422, detail="Resolve the preview errors before applying the import.")
+
+    for key, document in writes.items():
+        if key in before:
+            organizations.update(document)
+        else:
+            organizations.insert(document)
+    return result
 
 
 @router.get("/organizations/{organization_id}", response_model=OrganizationResponse)

@@ -48,6 +48,7 @@ class FakeDB:
     def __init__(self):
         self.collections = {
             "organizations": FakeCollection(),
+            "users": FakeCollection(),
             "alignment_access": FakeCollection(),
             "strategic_relationships": FakeCollection(),
             "strategic_contracts": FakeCollection(),
@@ -504,6 +505,80 @@ class TestAdministrationRoutes:
         assert body["updated"] == 0
         assert fake_db.collection("organizations").has("CORP")
         assert fake_db.collection("organizations").has("INDIA")
+
+    def test_preview_reports_import_changes_and_impacts_before_writing(self):
+        organizations = fake_db.collection("organizations")
+        for key, kind, parent in (
+            ("corp", "Corporate", None), ("east", "Division", "corp"),
+            ("west", "Division", "corp"), ("site", "Site", "east"),
+            ("child", "Team", "site"), ("old", "Site", "corp"),
+        ):
+            organizations.insert({
+                "_key": key, "name": key, "organization_type": kind,
+                "parent_organization_id": parent, "status": "active",
+            })
+        fake_db.collection("users").insert({"_key": "person", "display_name": "Planning Reviewer"})
+        fake_db.collection("alignment_access").insert({"_key": "grant", "organization_id": "child", "subject_id": "person"})
+        fake_db.collection("strategic_groups").insert({"_key": "council", "name": "Strategy Council"})
+        fake_db.collection("strategic_group_memberships").insert({
+            "_key": "group-site", "organization_id": "site", "strategic_group_id": "council",
+        })
+        fake_db.collection("planning_cycles").insert({"_key": "cycle", "name": "Annual Plan", "owner_organization_id": "corp"})
+        fake_db.collection("planning_cycle_participants").insert({
+            "_key": "participant", "planning_cycle_id": "cycle", "participant_type": "strategic_group", "participant_id": "council",
+        })
+        payload = {"full_reload": True, "csv_content": (
+            "name,code,organization_type,parent_organization_id\n"
+            "corp,corp,Corporate,\n"
+            "east,east,Division,corp\n"
+            "west,west,Division,corp\n"
+            "site,site,Site,west\n"
+            "child,child,Team,site\n"
+            "new,new,Site,corp\n"
+        )}
+        path = "/api/v1/organizations/import"
+        response = client.post(f"{path}/preview", json=payload)
+        assert response.status_code == 200
+        preview = response.json()
+        changes = {change["id"]: change for change in preview["changes"]}
+        assert changes["site"]["actions"] == ["moved"]
+        assert (changes["site"]["previous_parent"], changes["site"]["next_parent"]) == ("east", "west")
+        assert changes["new"]["actions"] == ["created"]
+        assert changes["old"]["actions"] == ["archived"]
+        assert preview["users"][0]["name"] == "Planning Reviewer"
+        assert preview["users"][0]["organizations"] == ["child"]
+        assert preview["groups"][0]["id"] == "council"
+        assert preview["cycles"][0]["id"] == "cycle"
+        assert organizations.get("site")["parent_organization_id"] == "east"
+        assert organizations.get("old")["status"] == "active"
+        assert not organizations.has("new")
+
+        confirmed = {**payload, "preview_token": preview["preview_token"]}
+        fake_db.collection("alignment_access").insert({"_key": "new-grant", "organization_id": "site", "subject_id": "another"})
+        assert client.post(path, json=confirmed).status_code == 409
+        assert not organizations.has("new")
+        refreshed = client.post(f"{path}/preview", json=payload).json()
+        assert client.post(path, json={**payload, "preview_token": refreshed["preview_token"]}).status_code == 200
+        assert organizations.has("new")
+        assert organizations.get("site")["parent_organization_id"] == "west"
+        assert organizations.get("old")["status"] == "archived"
+        assert fake_db.collection("strategic_group_memberships").has("group-site")
+
+    def test_invalid_import_preview_cannot_apply_or_archive_omitted_units(self):
+        organizations = fake_db.collection("organizations")
+        organizations.insert({"_key": "corp", "name": "Corporate", "organization_type": "Corporate", "status": "active"})
+        payload = {"full_reload": True, "csv_content": (
+            "name,code,organization_type,parent_organization_id\n"
+            "Valid,valid,Division,corp\n"
+            "Invalid,invalid,Site,unknown\n"
+        )}
+        path = "/api/v1/organizations/import"
+        preview = client.post(f"{path}/preview", json=payload).json()
+        assert preview["errors"] == ["Row 3: Parent organization not found"]
+        assert all("archived" not in change["actions"] for change in preview["changes"])
+        assert client.post(path, json={**payload, "preview_token": preview["preview_token"]}).status_code == 422
+        assert not organizations.has("valid")
+        assert organizations.get("corp")["status"] == "active"
 
     def test_create_strategic_group(self):
         payload = {

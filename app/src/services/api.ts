@@ -4,6 +4,7 @@ import {
   Driver,
   DriverCreate,
   GovernanceConfig,
+  OrganizationImportPreview,
   OrganizationImportResult,
   OrganizationResponse,
   PlanningCycle,
@@ -215,10 +216,14 @@ export const setOrganizationRoot = async (organizationId: string): Promise<Organ
   return post<OrganizationResponse>(`/api/v1/organizations/${organizationId}/set-root`)
 }
 
-export const importOrganizations = async (csvContent: string, fullReload = false): Promise<OrganizationImportResult> => {
+export const previewOrganizationImport = (csvContent: string, fullReload: boolean): Promise<OrganizationImportPreview> =>
+  post('/api/v1/organizations/import/preview', { csv_content: csvContent, full_reload: fullReload })
+
+export const importOrganizations = async (csvContent: string, fullReload = false, previewToken?: string): Promise<OrganizationImportResult> => {
   return post<OrganizationImportResult>('/api/v1/organizations/import', {
     csv_content: csvContent,
     full_reload: fullReload,
+    preview_token: previewToken,
   })
 }
 

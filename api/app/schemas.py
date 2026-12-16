@@ -913,6 +913,7 @@ class OrganizationImportRequest(BaseModel):
     """Organization import request schema."""
     csv_content: str
     full_reload: bool = False
+    preview_token: Optional[str] = None
 
 
 class OrganizationImportResponse(BaseModel):
@@ -922,6 +923,28 @@ class OrganizationImportResponse(BaseModel):
     updated: int
     skipped: int
     errors: List[str] = Field(default_factory=list)
+
+
+class OrganizationImportChange(BaseModel):
+    id: str
+    name: str
+    actions: list[Literal["created", "moved", "archived", "updated"]]
+    previous_parent: Optional[str] = None
+    next_parent: Optional[str] = None
+
+
+class OrganizationImportImpact(BaseModel):
+    id: str
+    name: str
+    organizations: list[str]
+
+
+class OrganizationImportPreview(OrganizationImportResponse):
+    changes: list[OrganizationImportChange]
+    users: list[OrganizationImportImpact]
+    groups: list[OrganizationImportImpact]
+    cycles: list[OrganizationImportImpact]
+    preview_token: str
 
 
 class GovernanceConfig(BaseModel):
