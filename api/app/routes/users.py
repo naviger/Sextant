@@ -12,6 +12,7 @@ from app.schemas import (
 from app.core.database import get_db
 from app.core.config import settings
 
+from app.services.alignment_access import assignments
 from app.services.user_directory import DirectoryUnavailable, find_keycloak_users
 from pydantic import BaseModel
 
@@ -100,14 +101,18 @@ async def get_current_user_profile(
 def search_user_directory(
     q: str = Query(default="", max_length=100),
     ids: list[str] = Query(default=[], max_length=25),
+    offset: int = Query(default=0, ge=0),
+    limit: int = Query(default=25, ge=1, le=50),
+    unassigned: bool = False,
     db=Depends(get_db), current_user: User = Depends(get_current_active_user),
 ):
     if "admin" not in current_user.roles:
         raise HTTPException(status_code=403, detail="User directory access is restricted")
 
+    excluded_ids = list({record["subject_id"] for record in assignments(db)}) if unassigned else []
     if settings.KEYCLOAK_DIRECTORY_CLIENT_SECRET:
         try:
-            users = find_keycloak_users(q.strip(), ids, None)
+            users = find_keycloak_users(q.strip(), ids, None, offset=offset, limit=limit, excluded_ids=excluded_ids)
         except DirectoryUnavailable as error:
             raise HTTPException(status_code=503, detail=str(error)) from error
         return [
@@ -121,12 +126,14 @@ def search_user_directory(
         FOR user IN users
           FILTER user.is_active != false AND user.username != null
           FILTER LENGTH(@ids) == 0 OR user._key IN @ids
+          FILTER user._key NOT IN @excluded_ids
           LET fullName = CONCAT_SEPARATOR(" ", user.first_name, user.last_name)
           FILTER @q == "" OR CONTAINS(LOWER(CONCAT_SEPARATOR(" ", user.username, fullName, user.display_name, user.email)), @q)
           SORT LOWER(NOT_NULL(user.display_name, user.username)), user._key
-          LIMIT 25
+          LIMIT @offset, @limit
           RETURN KEEP(user, "_key", "username", "display_name", "first_name", "last_name")
-    """, bind_vars={"q": q.strip().casefold(), "ids": ids})
+    """, bind_vars={"q": q.strip().casefold(), "ids": ids, "excluded_ids": excluded_ids,
+                    "offset": offset, "limit": limit if not ids else max(limit, len(ids))})
     return [directory_user(row) for row in rows]
 
 
