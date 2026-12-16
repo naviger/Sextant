@@ -19,7 +19,7 @@ class FakeCollection:
     def get(self, key):
         return self.documents[key]
 
-    def insert(self, document):
+    def insert(self, document, overwrite_mode=None):
         key = document.get("_key") or document.get("id")
         self.documents[key] = document
         return document
@@ -29,11 +29,16 @@ class FakeCollection:
         self.documents[key] = {**self.documents.get(key, {}), **document}
         return self.documents[key]
 
-    def delete(self, key):
+    def delete(self, key, ignore_missing=False):
         if key in self.documents:
             document = self.documents.pop(key)
             return document
-        raise KeyError(key)
+        if not ignore_missing:
+            raise KeyError(key)
+
+    def find(self, filters):
+        return [document for document in self.all()
+                if all(document.get(key) == value for key, value in filters.items())]
 
     def all(self):
         return list(self.documents.values())
@@ -43,6 +48,7 @@ class FakeDB:
     def __init__(self):
         self.collections = {
             "organizations": FakeCollection(),
+            "alignment_access": FakeCollection(),
             "strategic_relationships": FakeCollection(),
             "strategic_contracts": FakeCollection(),
             "strategic_groups": FakeCollection(),
@@ -227,6 +233,18 @@ class TestAdministrationRoutes:
         }
         assert client.get(url).json() == mapped.json()
         assert client.get(url.replace(f"/{cycle}/", "/wrong-cycle/")).status_code == 404
+
+        grant = "/api/v1/organizations/site-a/alignment-access/pilot-user"
+        assert client.put(grant, json={"role": "reviewer"}).status_code == 403
+        monkeypatch.setitem(app.dependency_overrides, get_current_active_user, override_current_user)
+        assert client.put(grant, json={"role": "reviewer"}).status_code == 200
+        sign_in("user", None)
+        assert client.get(url).json()["site_organization_ids"] == ["site-a"]
+        assert client.put(url, json={"site_organization_ids": []}).status_code == 403
+        monkeypatch.setitem(app.dependency_overrides, get_current_active_user, override_current_user)
+        assert client.delete(grant).status_code == 204
+        sign_in("user", None)
+        assert client.get(url).status_code == 403
 
         sign_in("site_alignment", "site-a")
         scoped = client.get(url)
