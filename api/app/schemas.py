@@ -169,6 +169,9 @@ class PlanningCycleResponse(BaseModel):
     description: Optional[str] = None
     owner_organization_id: str
     owner_organization_name: Optional[str] = None
+    owner_subject_id: Optional[str] = None
+    accountable_owner_name: Optional[str] = None
+    guided_setup: bool = False
     status: str = "Draft"
     start_date: Optional[datetime] = None
     end_date: Optional[datetime] = None
@@ -180,6 +183,31 @@ class PlanningCycleParticipantCreate(BaseModel):
     """Planning cycle participant creation schema."""
     participant_type: str
     participant_id: str
+
+
+class PlanningCycleSetup(BaseModel):
+    """Draft inputs and participants reviewed before opening a planning cycle."""
+
+    name: str
+    description: Optional[str] = None
+    owner_organization_id: str
+    owner_subject_id: Optional[str] = None
+    start_date: Optional[datetime] = None
+    end_date: Optional[datetime] = None
+    participants: list[PlanningCycleParticipantCreate] = Field(default_factory=list)
+    open_cycle: bool = False
+    expected_updated_at: Optional[datetime] = None
+
+
+class PlanningCycleReadinessCheck(BaseModel):
+    label: str
+    passed: bool
+    detail: str
+
+
+class PlanningCycleReadiness(BaseModel):
+    ready: bool
+    checks: list[PlanningCycleReadinessCheck]
 
 
 class PlanningCycleParticipantResponse(BaseModel):

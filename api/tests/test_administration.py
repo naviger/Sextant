@@ -701,6 +701,58 @@ class TestAdministrationRoutes:
         assert body["start_date"].startswith("2028-01-01")
         assert body["end_date"].startswith("2028-12-31")
 
+    def test_guided_planning_setup_requires_readiness_and_saves_roster_on_open(self):
+        organizations = fake_db.collection("organizations")
+        organizations.insert({"_key": "corp", "name": "Corporate", "status": "active"})
+        organizations.insert({"_key": "site", "name": "Site", "status": "active", "parent_organization_id": "corp"})
+        fake_db.collection("strategic_groups").insert({"_key": "council", "name": "Council", "status": "Active"})
+        base = "/api/v1/planning-cycles"
+        payload = {"name": "Guided cycle", "owner_organization_id": "corp", "participants": [
+            {"participant_type": "organization", "participant_id": "site"},
+        ]}
+        readiness = client.post(f"{base}/setup/readiness", json=payload)
+        assert readiness.status_code == 200
+        assert not readiness.json()["ready"]
+        assert fake_db.collection("planning_cycles").all() == []
+        assert client.post(f"{base}/setup", json={**payload, "open_cycle": True}).status_code == 422
+        draft_response = client.post(f"{base}/setup", json=payload)
+        assert draft_response.status_code == 200
+        draft = draft_response.json()
+        assert draft["status"] == "Draft"
+        assert draft["owner_subject_id"] == "admin-user"
+        url = f"{base}/{draft['id']}"
+        assert client.put(url, json={"status": "Planning"}).status_code == 409
+        assert client.get(f"{url}/participants").json()[0]["participant_id"] == "site"
+
+        payload.update(start_date="2028-01-01T00:00:00Z", end_date="2028-06-30T00:00:00Z",
+                       expected_updated_at=draft["updated_at"])
+        assert client.post(f"{base}/setup/readiness", json=payload).json()["ready"]
+        organizations.update({"_key": "site", "status": "archived"})
+        assert client.put(f"{url}/setup", json={**payload, "open_cycle": True}).status_code == 422
+        assert client.get(url).json()["status"] == "Draft"
+        payload["participants"] = [{"participant_type": "strategic_group", "participant_id": "council"}]
+        opened = client.put(f"{url}/setup", json={**payload, "open_cycle": True})
+        assert opened.status_code == 200
+        assert opened.json()["status"] == "Planning"
+        assert opened.json()["end_date"].startswith("2028-06-30")
+        assert [row["participant_id"] for row in client.get(f"{url}/participants").json()] == ["council"]
+        assert client.put(f"{url}/setup", json=payload).status_code == 409
+
+    def test_guided_planning_setup_rejects_reversed_dates_and_stale_draft(self):
+        fake_db.collection("organizations").insert({"_key": "corp", "name": "Corporate", "status": "active"})
+        base = "/api/v1/planning-cycles"
+        payload = {
+            "name": "Guided cycle", "owner_organization_id": "corp",
+            "start_date": "2028-07-01T00:00:00Z", "end_date": "2028-06-30T00:00:00Z",
+            "participants": [{"participant_type": "organization", "participant_id": "corp"}],
+        }
+        readiness = client.post(f"{base}/setup/readiness", json=payload).json()
+        assert [check["label"] for check in readiness["checks"] if not check["passed"]] == ["Planning dates"]
+        draft = client.post(f"{base}/setup", json=payload).json()
+        url = f"{base}/{draft['id']}/setup"
+        assert client.put(url, json={**payload, "expected_updated_at": "2000-01-01T00:00:00Z"}).status_code == 409
+        assert client.get(f"{base}/{draft['id']}").json()["updated_at"] == draft["updated_at"]
+
     def test_add_and_remove_planning_cycle_participants(self):
         fake_db.collection("organizations").insert(
             {
