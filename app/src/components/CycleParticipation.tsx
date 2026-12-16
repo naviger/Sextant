@@ -33,7 +33,10 @@ export function CycleParticipation({ cycleId, status, participants }: Props) {
         if (active) setError(failure instanceof Error ? failure.message : 'Unable to load the participation roster.')
       })
       .finally(() => { if (active) setLoading(false) })
-    useEffect(() => {
+    return () => { active = false }
+  }, [cycleId, status, participants, refresh])
+
+  useEffect(() => {
     if (!data || !user?.roles?.includes('admin')) return
     const ids = [...new Set(data.organizations.flatMap((organization) =>
       organization.actors.filter((actor) => actor.name === actor.subject_id).map((actor) => actor.subject_id)))]
@@ -47,9 +50,6 @@ export function CycleParticipation({ cycleId, status, participants }: Props) {
     })
     return () => { active = false }
   }, [data, user])
-
-  return () => { active = false }
-  }, [cycleId, status, participants, refresh])
 
   return (
     <section aria-labelledby="cycle-roster-title" className="grid gap-4 rounded-2xl border border-slate-200 bg-white p-4">
