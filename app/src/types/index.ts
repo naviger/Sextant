@@ -116,6 +116,26 @@ export interface OrganizationImportResult {
   errors: string[]
 }
 
+export interface OrganizationImportImpact {
+  id: string
+  name: string
+  organizations: string[]
+}
+
+export interface OrganizationImportPreview extends OrganizationImportResult {
+  changes: {
+    id: string
+    name: string
+    actions: ('created' | 'moved' | 'archived' | 'updated')[]
+    previous_parent: string | null
+    next_parent: string | null
+  }[]
+  users: OrganizationImportImpact[]
+  groups: OrganizationImportImpact[]
+  cycles: OrganizationImportImpact[]
+  preview_token: string
+}
+
 export interface GovernanceConfig {
   enterprise_name: string
   enterprise_code?: string | null
