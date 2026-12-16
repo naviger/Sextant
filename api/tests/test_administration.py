@@ -48,6 +48,8 @@ class FakeDB:
     def __init__(self):
         self.collections = {
             "organizations": FakeCollection(),
+            "administrative_audit": FakeCollection(),
+            "planning_setup_requests": FakeCollection(),
             "users": FakeCollection(),
             "alignment_access": FakeCollection(),
             "strategic_relationships": FakeCollection(),
@@ -822,6 +824,53 @@ class TestAdministrationRoutes:
         assert payload["recorded_at"] is None
         assert [row["organization_id"] for row in payload["organizations"]] == ["corp"]
         assert payload["groups"] == []
+
+    def test_audit_records_changes_and_setup_retry_does_not_duplicate(self):
+        org = client.post("/api/v1/organizations", json={
+            "name": "Audit Corporate", "code": "AUDIT", "organization_type": "Corporate",
+        }).json()
+        site = client.post("/api/v1/organizations", json={
+            "name": "Audit Site", "code": "AUDIT-SITE", "organization_type": "Site",
+            "parent_organization_id": org["id"],
+        }).json()
+        grant = f"/api/v1/organizations/{site['id']}/alignment-access/reviewer"
+        assert client.put(grant, json={"role": "reviewer"}).status_code == 200
+        assert client.put(grant, json={"role": "reviewer"}).status_code == 200
+        assert client.delete(grant).status_code == 204
+        path = "/api/v1/planning-cycles/setup"
+        payload = {
+            "name": "Retry audit cycle", "owner_organization_id": org["id"],
+            "request_id": "faa3d7a0-8495-4c7e-9581-f15e5fe41431",
+            "participants": [{"participant_type": "organization", "participant_id": site["id"]}],
+        }
+        first = client.post(path, json=payload)
+        assert first.status_code == 200
+        assert client.post(path, json=payload).json() == first.json()
+        assert client.post(path, json={**payload, "name": "Different"}).status_code == 409
+        cycle_id = first.json()["id"]
+        assert len(fake_db.collection("planning_cycles").all()) == 1
+
+        opened = {**payload, "request_id": "faa3d7a0-8495-4c7e-9581-f15e5fe41432",
+                  "expected_updated_at": first.json()["updated_at"], "open_cycle": True,
+                  "start_date": "2027-01-01T00:00:00Z", "end_date": "2027-02-01T00:00:00Z"}
+        url = f"/api/v1/planning-cycles/{cycle_id}/setup"
+        completed = client.put(url, json=opened)
+        assert completed.status_code == 200
+        assert client.put(url, json=opened).json() == completed.json()
+        assert completed.json()["status"] == "Planning"
+
+        feed = client.get("/api/v1/administrative-audit").json()["events"]
+        assert {event["category"] for event in feed} == {"organization", "access", "participant", "cycle"}
+        assert all(event["actor_id"] == "admin-user" and event["actor_name"] == "admin" for event in feed)
+        access = [event for event in feed if event["category"] == "access"]
+        assert [event["action"] for event in access] == ["Revoked", "Granted"]
+        assert access[0]["before"]["role"] == "reviewer"
+        participant = [event for event in feed if event["category"] == "participant"]
+        assert len(participant) == 1 and participant[0]["after"]["planning_cycle_id"] == cycle_id
+        cycle_events = [event for event in feed if event["category"] == "cycle"]
+        assert len(cycle_events) == 2 and cycle_events[0]["after"]["status"] == "Planning"
+        first_page = client.get("/api/v1/administrative-audit", params={"category": "access", "limit": 1}).json()
+        assert first_page["has_more"] and first_page["events"] == access[:1]
 
     def test_add_and_remove_planning_cycle_participants(self):
         fake_db.collection("organizations").insert(

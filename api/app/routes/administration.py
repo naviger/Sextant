@@ -1,5 +1,5 @@
 from datetime import datetime, timezone
-from typing import Any, Optional
+from typing import Any, Literal, Optional
 import csv
 import io
 import json
@@ -9,9 +9,10 @@ from hashlib import sha256
 from uuid import uuid4
 import re
 
-from fastapi import APIRouter, Depends, HTTPException, status
+from fastapi import APIRouter, Depends, HTTPException, Query, Request, status
 from pydantic import BaseModel, TypeAdapter
 
+from app.services.administrative_audit import COLLECTION as ADMIN_AUDIT, administrative_transaction
 from app.services.alignment_access import AlignmentRole, COLLECTION as ALIGNMENT_ACCESS, assignment_key, assignments, scope_roles
 from app.services.planning_participation import is_closed, resolve_roster
 from app.services.user_directory import DirectoryUnavailable, find_keycloak_users
@@ -1107,21 +1108,45 @@ def _validate_organization_parent(organizations, key, document, existing=None):
             raise HTTPException(status_code=409, detail="Organizations cannot move outside their Corporate hierarchy")
 
 
-def _organization_writer(db=Depends(get_db), current_user: User = Depends(get_current_active_user)):
+def _audit_source(request: Request):
+    return f"{request.method} {request.scope['route'].path}"
+
+
+def _organization_admin_writer(request: Request, db=Depends(get_db), current_user: User = Depends(get_current_active_user)):
     _user_can_manage_organization(current_user)
-    organizations = _collection(db, "organizations")
-    if not hasattr(db, "begin_transaction"):
-        yield organizations
-        return
-    # Checking and writing under one lock prevents two concurrent moves from creating a cycle.
-    transaction = db.begin_transaction(exclusive="organizations")
-    try:
-        yield transaction.collection("organizations")
-    except BaseException:
-        transaction.abort_transaction()
-        raise
+    with administrative_transaction(
+        db, current_user, _audit_source(request), exclusive=("organizations", "strategic_group_memberships"),
+    ) as transaction:
+        yield transaction
+
+
+def _organization_writer(db=Depends(_organization_admin_writer)):
+    return db.collection("organizations")
+
+
+@router.get("/administrative-audit")
+async def list_administrative_audit(
+    category: Optional[Literal["organization", "access", "participant", "cycle"]] = None,
+    offset: int = Query(0, ge=0), limit: int = Query(50, ge=1, le=100),
+    db=Depends(get_db), current_user: User = Depends(get_current_active_user),
+):
+    _user_can_manage_organization(current_user)
+    if hasattr(db, "has_collection") and not db.has_collection(ADMIN_AUDIT):
+        return {"events": [], "has_more": False}
+    if hasattr(db, "aql"):
+        rows = list(db.aql.execute(
+            """FOR event IN @@collection
+                FILTER @category == null OR event.category == @category
+                SORT event.occurred_at DESC, event._key DESC
+                LIMIT @offset, @limit
+                RETURN UNSET(event, "_id", "_rev")""",
+            bind_vars={"@collection": ADMIN_AUDIT, "category": category, "offset": offset, "limit": limit + 1},
+        ))
     else:
-        transaction.commit_transaction()
+        rows = [row for row in db.collection(ADMIN_AUDIT).all() if category is None or row["category"] == category]
+        rows.sort(key=lambda row: (row["occurred_at"], row["_key"]), reverse=True)
+        rows = rows[offset:offset + limit + 1]
+    return {"events": rows[:limit], "has_more": len(rows) > limit}
 
 
 @router.get("/organizations", response_model=list[OrganizationResponse])
@@ -1458,12 +1483,9 @@ async def update_organization(
 @router.post("/organizations/{organization_id}/set-root", response_model=OrganizationResponse)
 async def set_organization_as_root(
     organization_id: str,
-    db=Depends(get_db),
-    current_user: User = Depends(get_current_active_user),
+    organizations=Depends(_organization_writer),
 ):
     """Set a single top-level organization as the hierarchy root when no root is currently defined."""
-    _user_can_manage_organization(current_user)
-    organizations = _collection(db, "organizations")
     if not organizations.has(organization_id):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Organization not found")
 
@@ -1490,39 +1512,31 @@ async def set_organization_as_root(
             detail="Only the single top-level organization can be set as root.",
         )
 
-    top_org["is_root"] = True
-    top_org["updated_at"] = datetime.now(timezone.utc).isoformat()
-    organizations.update({"_key": organization_id, **top_org})
+    organizations.update({"_key": organization_id, "is_root": True, "updated_at": datetime.now(timezone.utc).isoformat()})
     return _organization_from_doc(organizations.get(organization_id))
 
 
 @router.patch("/organizations/{organization_id}/archive", response_model=OrganizationResponse)
 async def archive_organization(
     organization_id: str,
-    db=Depends(get_db),
-    current_user: User = Depends(get_current_active_user),
+    organizations=Depends(_organization_writer),
 ):
     """Archive an organization record."""
-    _user_can_manage_organization(current_user)
-    organizations = _collection(db, "organizations")
     if not organizations.has(organization_id):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Organization not found")
 
-    existing = organizations.get(organization_id)
-    existing["status"] = "archived"
-    existing["updated_at"] = datetime.now(timezone.utc).isoformat()
-    organizations.update({"_key": organization_id, **existing})
+    organizations.update({"_key": organization_id, "status": "archived", "updated_at": datetime.now(timezone.utc).isoformat()})
     return _organization_from_doc(organizations.get(organization_id))
 
 
 @router.delete("/organizations/{organization_id}", response_model=OrganizationResponse)
 async def delete_organization(
     organization_id: str,
-    db=Depends(get_db),
+    db=Depends(_organization_admin_writer),
     organizations=Depends(_organization_writer),
 ):
     """Delete an organization record."""
-    memberships = _collection(db, "strategic_group_memberships")
+    memberships = db.collection("strategic_group_memberships")
     if not organizations.has(organization_id):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Organization not found")
     if any(item.get("parent_organization_id") == organization_id for item in organizations.all()):
@@ -1564,15 +1578,22 @@ async def list_strategic_groups(
     return [_group_from_doc(item) for item in filtered]
 
 
+def _strategic_group_writer(request: Request, db=Depends(get_db), current_user: User = Depends(get_current_active_user)):
+    _user_can_manage_organization(current_user)
+    with administrative_transaction(
+        db, current_user, _audit_source(request), read=("organizations",),
+        exclusive=("strategic_groups", "strategic_group_memberships"),
+    ) as transaction:
+        yield transaction
+
+
 @router.post("/strategic-groups", response_model=StrategicGroupResponse)
 async def create_strategic_group(
     payload: StrategicGroupCreate,
-    db=Depends(get_db),
-    current_user: User = Depends(get_current_active_user),
+    db=Depends(_strategic_group_writer),
 ):
     """Create a strategic participation group."""
-    _user_can_manage_organization(current_user)
-    groups = _collection(db, "strategic_groups")
+    groups = db.collection("strategic_groups")
     now = datetime.now(timezone.utc).isoformat()
     base_key = _slugify(payload.name)
     key = base_key
@@ -1610,12 +1631,10 @@ async def get_strategic_group(
 async def update_strategic_group(
     group_id: str,
     payload: StrategicGroupUpdate,
-    db=Depends(get_db),
-    current_user: User = Depends(get_current_active_user),
+    db=Depends(_strategic_group_writer),
 ):
     """Update a strategic participation group."""
-    _user_can_manage_organization(current_user)
-    groups = _collection(db, "strategic_groups")
+    groups = db.collection("strategic_groups")
     if not groups.has(group_id):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Strategic group not found")
 
@@ -1629,19 +1648,14 @@ async def update_strategic_group(
 @router.patch("/strategic-groups/{group_id}/archive", response_model=StrategicGroupResponse)
 async def archive_strategic_group(
     group_id: str,
-    db=Depends(get_db),
-    current_user: User = Depends(get_current_active_user),
+    db=Depends(_strategic_group_writer),
 ):
     """Archive a strategic participation group."""
-    _user_can_manage_organization(current_user)
-    groups = _collection(db, "strategic_groups")
+    groups = db.collection("strategic_groups")
     if not groups.has(group_id):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Strategic group not found")
 
-    existing = groups.get(group_id)
-    existing["status"] = "Archived"
-    existing["updated_at"] = datetime.now(timezone.utc).isoformat()
-    groups.update({"_key": group_id, **existing})
+    groups.update({"_key": group_id, "status": "Archived", "updated_at": datetime.now(timezone.utc).isoformat()})
     return _group_from_doc(groups.get(group_id))
 
 
@@ -1680,14 +1694,12 @@ async def list_strategic_group_members(
 async def add_strategic_group_member(
     group_id: str,
     payload: StrategicGroupMembershipCreate,
-    db=Depends(get_db),
-    current_user: User = Depends(get_current_active_user),
+    db=Depends(_strategic_group_writer),
 ):
     """Add an organization member to a strategic participation group."""
-    _user_can_manage_organization(current_user)
-    groups = _collection(db, "strategic_groups")
-    memberships = _collection(db, "strategic_group_memberships")
-    organizations = _collection(db, "organizations")
+    groups = db.collection("strategic_groups")
+    memberships = db.collection("strategic_group_memberships")
+    organizations = db.collection("organizations")
 
     if not groups.has(group_id):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Strategic group not found")
@@ -1714,14 +1726,12 @@ async def add_strategic_group_member(
 async def remove_strategic_group_member(
     group_id: str,
     organization_id: str,
-    db=Depends(get_db),
-    current_user: User = Depends(get_current_active_user),
+    db=Depends(_strategic_group_writer),
 ):
     """Remove an organization member from a strategic participation group."""
-    _user_can_manage_organization(current_user)
-    groups = _collection(db, "strategic_groups")
-    memberships = _collection(db, "strategic_group_memberships")
-    organizations = _collection(db, "organizations")
+    groups = db.collection("strategic_groups")
+    memberships = db.collection("strategic_group_memberships")
+    organizations = db.collection("organizations")
 
     if not groups.has(group_id):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Strategic group not found")
@@ -1898,24 +1908,15 @@ def _planning_setup_checks(db, payload, accountable_owner_name):
 
 
 @contextmanager
-def _planning_cycle_transaction(db, *, include_memberships=False):
-    reference_collections = ["organizations", "strategic_groups"]
+def _planning_cycle_transaction(db, user, source, *, include_memberships=False, include_requests=False):
+    references = ["organizations", "strategic_groups"]
     if include_memberships:
-        reference_collections.append("strategic_group_memberships")
-    write_collections = ["planning_cycles", "planning_cycle_participants"]
-    for collection_name in reference_collections + write_collections:
-        _collection(db, collection_name)
-    if not hasattr(db, "begin_transaction"):
-        yield db
-        return
-    transaction = db.begin_transaction(read=reference_collections, exclusive=write_collections)
-    try:
+        references.append("strategic_group_memberships")
+    writes = ["planning_cycles", "planning_cycle_participants"]
+    if include_requests:
+        writes.append("planning_setup_requests")
+    with administrative_transaction(db, user, source, read=references, exclusive=writes) as transaction:
         yield transaction
-    except BaseException:
-        transaction.abort_transaction()
-        raise
-    else:
-        transaction.commit_transaction()
 
 
 @router.post("/planning-cycles/setup/readiness", response_model=PlanningCycleReadiness)
@@ -1949,8 +1950,23 @@ async def update_planning_cycle_setup(
 def _save_planning_cycle_setup(db, current_user, payload, cycle_id=None):
     """Save a draft or open a ready cycle, with the participant roster in the same transaction."""
     _user_can_manage_organization(current_user)
-    owner_id, owner_name = _accountable_cycle_owner(db, payload.owner_subject_id, current_user)
-    with _planning_cycle_transaction(db) as transaction:
+    request_key = None
+    if payload.request_id:
+        request_key = sha256(f"{current_user.id}:{payload.request_id}".encode()).hexdigest()
+    signature = sha256(json.dumps(
+        [cycle_id, payload.model_dump(mode="json", exclude={"request_id"})], sort_keys=True,
+    ).encode()).hexdigest() if request_key else None
+    with _planning_cycle_transaction(
+        db, current_user, "Planning cycle setup", include_requests=request_key is not None,
+    ) as transaction:
+        requests = transaction.collection("planning_setup_requests") if request_key else None
+        if requests is not None and requests.has(request_key):
+            receipt = requests.get(request_key)
+            if receipt["signature"] != signature:
+                raise HTTPException(status_code=409, detail="This setup request was already used for different changes.")
+            return PlanningCycleResponse.model_validate(receipt["result"])
+
+        owner_id, owner_name = _accountable_cycle_owner(db, payload.owner_subject_id, current_user)
         readiness, participants, unavailable = _planning_setup_checks(transaction, payload, owner_name)
         if payload.open_cycle and not readiness.ready:
             raise HTTPException(status_code=422, detail=" ".join(check.detail for check in readiness.checks if not check.passed))
@@ -1967,7 +1983,7 @@ def _save_planning_cycle_setup(db, current_user, payload, cycle_id=None):
                 raise HTTPException(status_code=409, detail="Only a draft cycle can be changed through setup.")
             stored_timestamp = existing.get("updated_at")
             if stored_timestamp and payload.expected_updated_at != TypeAdapter(datetime).validate_python(stored_timestamp):
-                raise HTTPException(status_code=409, detail="This draft changed. Reopen setup to review the latest version.")
+                raise HTTPException(status_code=409, detail="This draft changed. Reload the saved draft to review the latest version.")
 
         key = cycle_id or f"planning-cycle-{uuid4().hex}"
         now = datetime.now(timezone.utc).isoformat()
@@ -1996,19 +2012,26 @@ def _save_planning_cycle_setup(db, current_user, payload, cycle_id=None):
                            "participant_id": participant_id, "created_at": now})
 
         organizations = transaction.collection("organizations")
-        return _planning_cycle_from_doc(document, _resolve_owner_name(organizations, payload.owner_organization_id))
+        result = _planning_cycle_from_doc(document, _resolve_owner_name(organizations, payload.owner_organization_id))
+        if requests is not None:
+            requests.insert({"_key": request_key, "signature": signature, "result": result.model_dump(mode="json")})
+        return result
+
+
+def _planning_cycle_writer(request: Request, db=Depends(get_db), current_user: User = Depends(get_current_active_user)):
+    _user_can_manage_organization(current_user)
+    with _planning_cycle_transaction(db, current_user, _audit_source(request), include_memberships=True) as transaction:
+        yield transaction
 
 
 @router.post("/planning-cycles", response_model=PlanningCycleResponse)
 async def create_planning_cycle(
     payload: PlanningCycleCreate,
-    db=Depends(get_db),
-    current_user: User = Depends(get_current_active_user),
+    db=Depends(_planning_cycle_writer),
 ):
     """Create a planning cycle."""
-    _user_can_manage_organization(current_user)
-    organizations = _collection(db, "organizations")
-    planning_cycles = _collection(db, "planning_cycles")
+    organizations = db.collection("organizations")
+    planning_cycles = db.collection("planning_cycles")
 
     if not organizations.has(payload.owner_organization_id):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Owner organization not found")
@@ -2048,12 +2071,6 @@ async def get_planning_cycle(
     cycle = planning_cycles.get(cycle_id)
     owner_name = _resolve_owner_name(organizations, cycle.get("owner_organization_id"))
     return _planning_cycle_from_doc(cycle, owner_name)
-
-
-def _planning_cycle_writer(db=Depends(get_db), current_user: User = Depends(get_current_active_user)):
-    _user_can_manage_organization(current_user)
-    with _planning_cycle_transaction(db, include_memberships=True) as transaction:
-        yield transaction
 
 
 def _update_cycle_roster_snapshot(db, existing, proposed):
@@ -2459,6 +2476,7 @@ async def add_planning_cycle_participant(
         "created_at": now,
     }
     participants.insert(doc)
+    planning_cycles.update({"_key": cycle_id, "updated_at": now})
 
     return _planning_cycle_participant_from_docs(
         doc,
@@ -2504,6 +2522,7 @@ async def remove_planning_cycle_participant(
         participants.delete(key)
     else:
         del participants.documents[key]
+    planning_cycles.update({"_key": cycle_id, "updated_at": datetime.now(timezone.utc).isoformat()})
 
     if normalized_type == "organization" and organizations.has(participant_id):
         source = organizations.get(participant_id)
@@ -3473,27 +3492,33 @@ async def list_alignment_access(
     return list(assignments(db, {"organization_id": organization_id}))
 
 
+def _alignment_access_writer(request: Request, db=Depends(get_db), current_user: User = Depends(get_current_active_user)):
+    _user_can_manage_organization(current_user)
+    with administrative_transaction(
+        db, current_user, _audit_source(request), read=("organizations",), exclusive=(ALIGNMENT_ACCESS,),
+    ) as transaction:
+        yield transaction
+
+
 @router.put("/organizations/{organization_id}/alignment-access/{subject_id}", response_model=AlignmentAssignment)
 async def set_alignment_access(
     organization_id: str, subject_id: str, payload: AlignmentAssignmentUpdate,
-    db=Depends(get_db), user: User = Depends(get_current_active_user),
+    db=Depends(_alignment_access_writer),
 ):
-    _user_can_manage_organization(user)
-    if not active_organization_scope(_collection(db, "organizations"), organization_id):
+    if not active_organization_scope(db.collection("organizations"), organization_id):
         raise HTTPException(status_code=404, detail="Active organization scope not found")
     key = assignment_key(organization_id, subject_id)
     record = {"_key": key, "organization_id": organization_id, "subject_id": subject_id, "role": payload.role}
-    collection = _collection(db, ALIGNMENT_ACCESS)
+    collection = db.collection(ALIGNMENT_ACCESS)
     collection.insert(record, overwrite_mode="replace")
     return record
 
 
 @router.delete("/organizations/{organization_id}/alignment-access/{subject_id}", status_code=204)
 async def revoke_alignment_access(
-    organization_id: str, subject_id: str, db=Depends(get_db), user: User = Depends(get_current_active_user),
+    organization_id: str, subject_id: str, db=Depends(_alignment_access_writer),
 ):
-    _user_can_manage_organization(user)
-    collection = _collection(db, ALIGNMENT_ACCESS)
+    collection = db.collection(ALIGNMENT_ACCESS)
     collection.delete(assignment_key(organization_id, subject_id), ignore_missing=True)
 
 

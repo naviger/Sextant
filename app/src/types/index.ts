@@ -296,6 +296,7 @@ export interface PlanningCycleSetup extends Omit<PlanningCycleCreate, 'status'> 
   participants: PlanningCycleSetupParticipant[]
   open_cycle?: boolean
   expected_updated_at?: string | null
+  request_id?: string
 }
 
 export interface PlanningCycleReadiness {

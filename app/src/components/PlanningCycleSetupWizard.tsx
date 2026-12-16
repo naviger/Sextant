@@ -1,8 +1,8 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { UserPicker } from './UserPicker'
 import { useAuth } from '../context/AuthContext'
 import {
-  checkPlanningCycleSetup, getPlanningCycleParticipants, getPlanningCycleParticipantSuggestions,
+  checkPlanningCycleSetup, getPlanningCycle, getPlanningCycleParticipants, getPlanningCycleParticipantSuggestions,
   getStrategicGroups, savePlanningCycleSetup,
 } from '../services/api'
 import {
@@ -35,6 +35,10 @@ export function PlanningCycleSetupWizard({ draft, organizations, onSaved, onCanc
   const [selection, setSelection] = useState('')
   const [readiness, setReadiness] = useState<PlanningCycleReadiness | null>(null)
   const [loadingDraft, setLoadingDraft] = useState(!!draft)
+  const [loadAttempt, setLoadAttempt] = useState(0)
+  const [savedVersion, setSavedVersion] = useState(draft?.updated_at)
+  const [failedSave, setFailedSave] = useState<boolean>()
+  const previousRequest = useRef<{ signature: string; id: string }>()
   const [draftError, setDraftError] = useState('')
   const [groupError, setGroupError] = useState('')
   const [busy, setBusy] = useState(false)
@@ -46,16 +50,34 @@ export function PlanningCycleSetupWizard({ draft, organizations, onSaved, onCanc
       if (active) setGroups(rows.filter((group) => group.status.toLowerCase() === 'active'))
     }).catch(() => { if (active) setGroupError('Strategic groups could not be loaded. You can still select organizations.') })
     if (draft) {
-      getPlanningCycleParticipants(draft.id)
-        .then((rows) => {
-          if (active) setParticipants(rows.flatMap(({ participant_type, participant_id }) =>
+      setLoadingDraft(true)
+      setDraftError('')
+      Promise.all([getPlanningCycle(draft.id), getPlanningCycleParticipants(draft.id)])
+        .then(([saved, rows]) => {
+          if (!active) return
+          if (saved.status !== 'Draft') {
+            setDraftError('This cycle is no longer a draft. Return to the cycle list to see its current status.')
+            return
+          }
+          setSavedVersion(saved.updated_at)
+          setName(saved.name)
+          setDescription(saved.description ?? '')
+          setOrganizationId(saved.owner_organization_id)
+          setOwnerIds(saved.owner_subject_id ? [saved.owner_subject_id] : [])
+          setStartDate(saved.start_date?.slice(0, 10) ?? '')
+          setEndDate(saved.end_date?.slice(0, 10) ?? '')
+          setParticipants(rows.flatMap(({ participant_type, participant_id }) =>
             participant_type === 'organization' || participant_type === 'strategic_group' ? [{ participant_type, participant_id }] : []))
+          previousRequest.current = undefined
+          setReadiness(null)
+          setFailedSave(undefined)
+          setStep(0)
         })
-        .catch(() => { if (active) setDraftError('The draft roster could not be loaded. Reopen setup before editing this draft.') })
+        .catch(() => { if (active) setDraftError('The saved draft could not be loaded.') })
         .finally(() => { if (active) setLoadingDraft(false) })
     }
     return () => { active = false }
-  }, [draft])
+  }, [draft, loadAttempt])
 
   useEffect(() => {
     if (!organizationId) return
@@ -85,12 +107,13 @@ export function PlanningCycleSetupWizard({ draft, organizations, onSaved, onCanc
       name: name.trim(), description: description.trim() || undefined, owner_organization_id: organizationId,
       owner_subject_id: ownerIds[0], start_date: startDate ? `${startDate}T00:00:00Z` : null,
       end_date: endDate ? `${endDate}T00:00:00Z` : null, participants,
-      open_cycle: openCycle, expected_updated_at: draft?.updated_at,
+      open_cycle: openCycle, expected_updated_at: savedVersion,
     }
   }
 
   async function checkReadiness() {
     setStep(2)
+    setFailedSave(undefined)
     setReadiness(null)
     setBusy(true)
     setError('')
@@ -106,10 +129,16 @@ export function PlanningCycleSetupWizard({ draft, organizations, onSaved, onCanc
   async function save(openCycle: boolean) {
     setBusy(true)
     setError('')
+    setFailedSave(undefined)
+    const setup = payload(openCycle)
+    const signature = JSON.stringify(setup)
+    if (previousRequest.current?.signature !== signature) {
+      previousRequest.current = { signature, id: crypto.randomUUID() }
+    }
     try {
-      await onSaved(await savePlanningCycleSetup(payload(openCycle), draft?.id))
+      await onSaved(await savePlanningCycleSetup({ ...setup, request_id: previousRequest.current.id }, draft?.id))
     } catch (failure) {
-      setReadiness(null)
+      setFailedSave(openCycle)
       setError(failure instanceof Error ? failure.message : 'Unable to save planning cycle')
     } finally {
       setBusy(false)
@@ -125,6 +154,12 @@ export function PlanningCycleSetupWizard({ draft, organizations, onSaved, onCanc
       </ol>
       {loadingDraft && <p role="status">Loading draft participants…</p>}
       {(error || draftError) && <p role="alert" className="mb-4 text-rose-700">{error || draftError}</p>}
+      {draft && (draftError || failedSave !== undefined) && <button type="button" className="button-secondary mb-4"
+        disabled={busy || loadingDraft} onClick={() => {
+          if (!draftError && !window.confirm('Reload the saved draft and replace your unsaved edits?')) return
+          setError('')
+          setLoadAttempt((current) => current + 1)
+        }}>{draftError ? 'Retry loading draft' : 'Reload saved draft'}</button>}
       <fieldset disabled={busy || loadingDraft || !!draftError} className="min-w-0 space-y-4">
         {step === 0 && <>
           <label className="block">Cycle name<input className="input-field mt-1" value={name} onChange={(event) => setName(event.target.value)} /></label>
@@ -194,19 +229,24 @@ export function PlanningCycleSetupWizard({ draft, organizations, onSaved, onCanc
         <div className="flex flex-wrap gap-2">
           {step > 0 && <button type="button" className="button-secondary" onClick={() => {
             setStep(step - 1)
+            setFailedSave(undefined)
             setReadiness(null)
             setError('')
           }}>Back</button>}
           {step === 0 && <button type="button" className="button-primary" onClick={() => setStep(1)}>Next: Participants</button>}
           {step === 1 && <button type="button" className="button-primary" onClick={() => void checkReadiness()}>Check readiness</button>}
           {step === 2 && <>
-            <button type="button" className="button-primary" disabled={!readiness?.ready} onClick={() => void save(true)}>Open cycle</button>
-            <button type="button" className="button-secondary" disabled={!name.trim() || !organizationId} onClick={() => void save(false)}>Save draft</button>
+            {failedSave === undefined ? <>
+              <button type="button" className="button-primary" disabled={!readiness?.ready} onClick={() => void save(true)}>Open cycle</button>
+              <button type="button" className="button-secondary" disabled={!name.trim() || !organizationId} onClick={() => void save(false)}>Save draft</button>
+            </> : <button type="button" className="button-primary" onClick={() => void save(failedSave)}>
+              {failedSave ? 'Retry opening cycle' : 'Retry saving draft'}
+            </button>}
             <button type="button" className="button-secondary" onClick={() => void checkReadiness()}>Check again</button>
           </>}
-          {draft && <button type="button" className="button-secondary" onClick={onCancel}>Cancel setup</button>}
         </div>
       </fieldset>
+      {draft && <button type="button" className="button-secondary mt-3" disabled={busy} onClick={onCancel}>Cancel setup</button>}
     </article>
   )
 }
