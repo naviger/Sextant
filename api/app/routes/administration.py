@@ -4,13 +4,16 @@ import csv
 import io
 import json
 from collections import defaultdict
+from contextlib import contextmanager
 from hashlib import sha256
+from uuid import uuid4
 import re
 
 from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, TypeAdapter
 
 from app.services.alignment_access import AlignmentRole, COLLECTION as ALIGNMENT_ACCESS, assignment_key, assignments, scope_roles
+from app.services.user_directory import DirectoryUnavailable, find_keycloak_users
 
 from app.core.config import settings
 from app.core.database import get_db
@@ -26,6 +29,9 @@ from app.schemas import (
     PlanningCycleParticipantResponse,
     PlanningCycleParticipantSuggestionResponse,
     PlanningCycleResponse,
+    PlanningCycleSetup,
+    PlanningCycleReadiness,
+    PlanningCycleReadinessCheck,
     StrategyReviewCreate,
     StrategyReviewDetailResponse,
     StrategyReviewInitiativeLinkResponse,
@@ -214,6 +220,9 @@ def _planning_cycle_from_doc(
         description=doc.get("description"),
         owner_organization_id=doc.get("owner_organization_id"),
         owner_organization_name=owner_organization_name,
+        owner_subject_id=doc.get("owner_subject_id"),
+        accountable_owner_name=doc.get("accountable_owner_name"),
+        guided_setup=doc.get("guided_setup", False),
         status=doc.get("status", "Draft"),
         start_date=doc.get("start_date"),
         end_date=doc.get("end_date"),
@@ -1805,6 +1814,184 @@ async def suggest_planning_cycle_participants(
     )
 
 
+def _accountable_cycle_owner(db, subject_id, current_user):
+    if not subject_id or subject_id == current_user.id:
+        name = " ".join(filter(None, (current_user.first_name, current_user.last_name)))
+        return current_user.id, name or current_user.username
+    if "admin" not in current_user.roles:
+        raise HTTPException(status_code=403, detail="Select yourself as owner or ask an administrator to assign another account.")
+    if settings.KEYCLOAK_DIRECTORY_CLIENT_SECRET:
+        try:
+            matches = find_keycloak_users("", [subject_id], None)
+        except DirectoryUnavailable as error:
+            raise HTTPException(status_code=503, detail=str(error)) from error
+        if not matches:
+            return subject_id, None
+        user = matches[0]
+        name = " ".join(filter(None, (user.get("firstName"), user.get("lastName"))))
+        return subject_id, name or user["username"]
+
+    users = _collection(db, "users")
+    user = users.get(subject_id) if users.has(subject_id) else None
+    if user and user.get("is_active", True):
+        name = " ".join(filter(None, (user.get("first_name"), user.get("last_name"))))
+        return subject_id, user.get("display_name") or name or user.get("username") or subject_id
+    return subject_id, None
+
+
+def _active_planning_organization(organizations, organization_id):
+    if not organizations.has(organization_id):
+        return False
+    organization = organizations.get(organization_id)
+    try:
+        ancestors = list(_organization_ancestors(
+            organizations, organization.get("parent_organization_id"), child_id=organization_id,
+        ))
+    except HTTPException:
+        return False
+    return all(_normalize(row.get("status", "active")) == "active"
+               for _, row in [(organization_id, organization), *ancestors])
+
+
+def _planning_setup_checks(db, payload, accountable_owner_name):
+    organizations = db.collection("organizations")
+    groups = db.collection("strategic_groups")
+    participants = set()
+    unavailable = []
+    for participant in payload.participants:
+        kind, key = participant.participant_type, participant.participant_id
+        if kind == "organization":
+            active = _active_planning_organization(organizations, key)
+            source = organizations
+        else:
+            active = kind == "strategic_group" and groups.has(key) and _normalize(groups.get(key).get("status")) == "active"
+            source = groups
+        if active:
+            participants.add((kind, key))
+        else:
+            unavailable.append(source.get(key).get("name", key) if source.has(key) else key)
+
+    dates_valid = bool(payload.start_date and payload.end_date and payload.start_date.date() <= payload.end_date.date())
+    owner_active = _active_planning_organization(organizations, payload.owner_organization_id)
+    checks = [
+        PlanningCycleReadinessCheck(label="Cycle name", passed=bool(payload.name.strip()),
+                                    detail=payload.name.strip() or "Enter a cycle name."),
+        PlanningCycleReadinessCheck(label="Owning organization", passed=owner_active,
+                                    detail=organizations.get(payload.owner_organization_id)["name"] if owner_active
+                                    else "Select an active owning organization."),
+        PlanningCycleReadinessCheck(label="Accountable owner", passed=bool(accountable_owner_name),
+                                    detail=accountable_owner_name or "Select an active directory account."),
+        PlanningCycleReadinessCheck(label="Planning dates", passed=dates_valid,
+                                    detail=f"{payload.start_date.date()} through {payload.end_date.date()}" if dates_valid
+                                    else "Enter a start and end date, with the end on or after the start."),
+        PlanningCycleReadinessCheck(label="Participants", passed=bool(participants) and not unavailable,
+                                    detail="Unavailable participants: " + ", ".join(sorted(set(unavailable))) if unavailable
+                                    else f"{len(participants)} active participant(s)." if participants
+                                    else "Select at least one active organization or strategic group."),
+    ]
+    return PlanningCycleReadiness(ready=all(check.passed for check in checks), checks=checks), participants, unavailable
+
+
+@contextmanager
+def _planning_setup_transaction(db):
+    reference_collections = ["organizations", "strategic_groups"]
+    write_collections = ["planning_cycles", "planning_cycle_participants"]
+    for collection_name in reference_collections + write_collections:
+        _collection(db, collection_name)
+    if not hasattr(db, "begin_transaction"):
+        yield db
+        return
+    transaction = db.begin_transaction(read=reference_collections, exclusive=write_collections)
+    try:
+        yield transaction
+    except BaseException:
+        transaction.abort_transaction()
+        raise
+    else:
+        transaction.commit_transaction()
+
+
+@router.post("/planning-cycles/setup/readiness", response_model=PlanningCycleReadiness)
+async def check_planning_cycle_setup(
+    payload: PlanningCycleSetup, db=Depends(get_db), current_user: User = Depends(get_current_active_user),
+):
+    """Check the proposed setup without creating or opening a cycle."""
+    _user_can_manage_organization(current_user)
+    _, owner_name = _accountable_cycle_owner(db, payload.owner_subject_id, current_user)
+    for collection_name in ("organizations", "strategic_groups"):
+        _collection(db, collection_name)
+    readiness, _, _ = _planning_setup_checks(db, payload, owner_name)
+    return readiness
+
+
+@router.post("/planning-cycles/setup", response_model=PlanningCycleResponse)
+async def create_planning_cycle_setup(
+    payload: PlanningCycleSetup, db=Depends(get_db), current_user: User = Depends(get_current_active_user),
+):
+    return _save_planning_cycle_setup(db, current_user, payload)
+
+
+@router.put("/planning-cycles/{cycle_id}/setup", response_model=PlanningCycleResponse)
+async def update_planning_cycle_setup(
+    cycle_id: str, payload: PlanningCycleSetup, db=Depends(get_db),
+    current_user: User = Depends(get_current_active_user),
+):
+    return _save_planning_cycle_setup(db, current_user, payload, cycle_id)
+
+
+def _save_planning_cycle_setup(db, current_user, payload, cycle_id=None):
+    """Save a draft or open a ready cycle, with the participant roster in the same transaction."""
+    _user_can_manage_organization(current_user)
+    owner_id, owner_name = _accountable_cycle_owner(db, payload.owner_subject_id, current_user)
+    with _planning_setup_transaction(db) as transaction:
+        readiness, participants, unavailable = _planning_setup_checks(transaction, payload, owner_name)
+        if payload.open_cycle and not readiness.ready:
+            raise HTTPException(status_code=422, detail=" ".join(check.detail for check in readiness.checks if not check.passed))
+        if not all(check.passed for check in readiness.checks[:3]) or unavailable:
+            raise HTTPException(status_code=422, detail="Supply a name, active owner and organization, and valid participant selections.")
+        cycles = transaction.collection("planning_cycles")
+        roster = transaction.collection("planning_cycle_participants")
+        existing = {}
+        if cycle_id:
+            if not cycles.has(cycle_id):
+                raise HTTPException(status_code=404, detail="Planning cycle not found")
+            existing = cycles.get(cycle_id)
+            if _normalize(existing.get("status")) != "draft":
+                raise HTTPException(status_code=409, detail="Only a draft cycle can be changed through setup.")
+            stored_timestamp = existing.get("updated_at")
+            if stored_timestamp and payload.expected_updated_at != TypeAdapter(datetime).validate_python(stored_timestamp):
+                raise HTTPException(status_code=409, detail="This draft changed. Reopen setup to review the latest version.")
+
+        key = cycle_id or f"planning-cycle-{uuid4().hex}"
+        now = datetime.now(timezone.utc).isoformat()
+        document = {
+            **existing,
+            "_key": key, "name": payload.name.strip(), "description": payload.description,
+            "owner_organization_id": payload.owner_organization_id, "owner_subject_id": owner_id,
+            "accountable_owner_name": owner_name, "guided_setup": True,
+            "start_date": _iso_or_none(payload.start_date), "end_date": _iso_or_none(payload.end_date),
+            "status": "Planning" if payload.open_cycle else "Draft",
+            "created_at": existing.get("created_at") or now, "updated_at": now,
+        }
+        if existing:
+            cycles.update(document)
+        else:
+            cycles.insert(document)
+
+        selected = {_planning_cycle_participant_key(key, kind, participant_id): (kind, participant_id)
+                    for kind, participant_id in participants}
+        current = {record["_key"] for record in roster.find({"planning_cycle_id": key})}
+        for removed in current - selected.keys():
+            roster.delete(removed)
+        for added in selected.keys() - current:
+            kind, participant_id = selected[added]
+            roster.insert({"_key": added, "planning_cycle_id": key, "participant_type": kind,
+                           "participant_id": participant_id, "created_at": now})
+
+        organizations = transaction.collection("organizations")
+        return _planning_cycle_from_doc(document, _resolve_owner_name(organizations, payload.owner_organization_id))
+
+
 @router.post("/planning-cycles", response_model=PlanningCycleResponse)
 async def create_planning_cycle(
     payload: PlanningCycleCreate,
@@ -1881,6 +2068,9 @@ async def update_planning_cycle(
         update_data["end_date"] = _iso_or_none(update_data["end_date"])
 
     existing = planning_cycles.get(cycle_id)
+    if (existing.get("guided_setup") and _normalize(existing.get("status")) == "draft"
+            and _normalize(update_data.get("status", "draft")) not in {"draft", "archived"}):
+        raise HTTPException(status_code=409, detail="Use Resume setup and the readiness check to open this draft.")
     update_data["updated_at"] = datetime.now(timezone.utc).isoformat()
     planning_cycles.update({"_key": cycle_id, **existing, **update_data})
 

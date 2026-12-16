@@ -9,6 +9,8 @@ import {
   OrganizationResponse,
   PlanningCycle,
   PlanningCycleCreate,
+  PlanningCycleReadiness,
+  PlanningCycleSetup,
   PlanningCycleParticipant,
   PlanningCycleParticipantSuggestion,
   StrategyReview,
@@ -333,6 +335,12 @@ export const getPlanningCycles = async (search?: string): Promise<PlanningCycle[
 export const createPlanningCycle = async (payload: PlanningCycleCreate): Promise<PlanningCycle> => {
   return post<PlanningCycle>('/api/v1/planning-cycles', payload)
 }
+
+export const checkPlanningCycleSetup = (payload: PlanningCycleSetup): Promise<PlanningCycleReadiness> =>
+  post('/api/v1/planning-cycles/setup/readiness', payload)
+
+export const savePlanningCycleSetup = (payload: PlanningCycleSetup, draftId?: string): Promise<PlanningCycle> =>
+  draftId ? put(`/api/v1/planning-cycles/${encodeURIComponent(draftId)}/setup`, payload) : post('/api/v1/planning-cycles/setup', payload)
 
 export const getPlanningCycle = async (cycleId: string): Promise<PlanningCycle> => {
   return get<PlanningCycle>(`/api/v1/planning-cycles/${cycleId}`)

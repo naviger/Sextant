@@ -267,6 +267,9 @@ export interface PlanningCycle {
   description?: string | null
   owner_organization_id: string
   owner_organization_name?: string | null
+  owner_subject_id?: string | null
+  accountable_owner_name?: string | null
+  guided_setup?: boolean
   status: 'Draft' | 'Planning' | 'Negotiation' | 'Approved' | 'Executing' | 'Completed' | 'Archived' | string
   start_date?: string | null
   end_date?: string | null
@@ -281,6 +284,23 @@ export interface PlanningCycleCreate {
   status: 'Draft' | 'Planning' | 'Negotiation' | 'Approved' | 'Executing' | 'Completed' | 'Archived' | string
   start_date?: string | null
   end_date?: string | null
+}
+
+export interface PlanningCycleSetupParticipant {
+  participant_type: 'organization' | 'strategic_group'
+  participant_id: string
+}
+
+export interface PlanningCycleSetup extends Omit<PlanningCycleCreate, 'status'> {
+  owner_subject_id?: string
+  participants: PlanningCycleSetupParticipant[]
+  open_cycle?: boolean
+  expected_updated_at?: string | null
+}
+
+export interface PlanningCycleReadiness {
+  ready: boolean
+  checks: { label: string; passed: boolean; detail: string }[]
 }
 
 export interface PlanningCycleParticipant {
