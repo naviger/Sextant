@@ -12,7 +12,7 @@ class DirectoryUnavailable(Exception):
     pass
 
 
-def find_keycloak_users(query, ids, allowed_subjects):
+def find_keycloak_users(query, ids, allowed_subjects, *, offset=0, limit=25, excluded_ids=()):
     if allowed_subjects is not None:
         if not allowed_subjects:
             return []
@@ -27,10 +27,13 @@ def find_keycloak_users(query, ids, allowed_subjects):
     realm = quote(settings.KEYCLOAK_REALM, safe="")
     users_url = f"{keycloak}/admin/realms/{realm}/users"
 
+    excluded_ids = set(excluded_ids)
+
     def selectable(user):
         return (user.get("enabled") and user.get("id") and user.get("username")
                 and not user.get("serviceAccountClientId")
                 and not user["username"].startswith("service-account-")
+                and user["id"] not in excluded_ids
                 and (allowed_subjects is None or user["id"] in allowed_subjects))
 
     try:
@@ -56,16 +59,18 @@ def find_keycloak_users(query, ids, allowed_subjects):
                             users.append(user)
                 return users
 
-            users, offset = [], 0
-            while len(users) < 25:
-                params = {"enabled": "true", "first": offset, "max": 50}
+            users, directory_offset = [], 0
+            while len(users) < limit:
+                params = {"enabled": "true", "first": directory_offset, "max": 50}
                 if query:
                     params["search"] = query
                 page = client.get(users_url, params=params, headers=headers).raise_for_status().json()
-                users.extend(user for user in page if selectable(user))
+                matches = [user for user in page if selectable(user)]
+                users.extend(matches[offset:])
+                offset = max(offset - len(matches), 0)
                 if len(page) < 50:
                     break
-                offset += len(page)
-            return users[:25]
+                directory_offset += len(page)
+            return users[:limit]
     except (httpx.HTTPError, KeyError, ValueError) as error:
         raise DirectoryUnavailable("The Keycloak user directory is temporarily unavailable") from error

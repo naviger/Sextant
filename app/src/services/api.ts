@@ -882,9 +882,18 @@ export const updateCapabilityAssessment = async (
 
 export type SextantDirectoryUser = { id: string; name: string; username: string }
 
-export const searchUserDirectory = ({ query, ids }: { query?: string; ids?: string[] }): Promise<SextantDirectoryUser[]> => {
+export const searchUserDirectory = ({ query, ids, offset, limit, unassigned }: {
+  query?: string
+  ids?: string[]
+  offset?: number
+  limit?: number
+  unassigned?: boolean
+}): Promise<SextantDirectoryUser[]> => {
   const params = new URLSearchParams()
   if (query) params.set('q', query)
   ids?.forEach((id) => params.append('ids', id))
+  if (offset !== undefined) params.set('offset', String(offset))
+  if (limit !== undefined) params.set('limit', String(limit))
+  if (unassigned) params.set('unassigned', 'true')
   return get(`/api/v1/users/directory?${params}`)
 }

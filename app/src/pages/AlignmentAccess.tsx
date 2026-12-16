@@ -2,6 +2,7 @@ import { LoginButton } from '../components/LoginButton'
 import { FormEvent, useEffect, useState } from 'react'
 import { Link } from 'react-router-dom'
 import { MainMenu } from '../components/MainMenu'
+import { UserDirectory } from '../components/UserDirectory'
 import { UserPicker } from '../components/UserPicker'
 import { del, get, getOrganizations, put, searchUserDirectory } from '../services/api'
 import { OrganizationResponse } from '../types'
@@ -17,6 +18,7 @@ export function AlignmentAccess({ view = 'scope' }: { view?: 'scope' | 'users' }
   const title = userFirst ? 'User management' : 'Alignment Access'
   const [organizations, setOrganizations] = useState<OrganizationResponse[]>([])
   const [scope, setScope] = useState('')
+  const [directoryRevision, setDirectoryRevision] = useState(0)
   const [subjects, setSubjects] = useState<string[]>([])
   const [role, setRole] = useState<Role>('reviewer')
   const [assignments, setAssignments] = useState<Assignment[]>([])
@@ -68,6 +70,7 @@ export function AlignmentAccess({ view = 'scope' }: { view?: 'scope' | 'users' }
         setAssignments((current) => current.filter((assignment) => assignment.subject_id !== subject))
         setNotice('Assignment revoked.')
       }
+      setDirectoryRevision((current) => current + 1)
     } catch (failure) {
       setError(errorText(failure))
     } finally {
@@ -84,12 +87,6 @@ export function AlignmentAccess({ view = 'scope' }: { view?: 'scope' | 'users' }
     ? assignments.filter((assignment) => assignment.subject_id === subjects[0])
     : assignments
   const showAssignments = scope && (!userFirst || subjects.length > 0)
-  const userPicker = <UserPicker label="User" value={subjects} onChange={(ids) => {
-    setSubjects(ids)
-    setNotice('')
-    setError('')
-  }} />
-
   return <div className="min-h-screen bg-slate-100">
     <header className="flex items-center justify-between border-b bg-white px-6 py-4">
       <img src="/sextant-logo-horiz.svg" alt="Sextant" className="h-8 w-auto" />
@@ -102,7 +99,15 @@ export function AlignmentAccess({ view = 'scope' }: { view?: 'scope' | 'users' }
         {userFirst && <Link className="button-secondary" to="/administration/alignment-access">View all assignments by organization</Link>}
       </header>
       <section className="surface-panel grid gap-4 rounded-2xl p-5">
-        {userFirst && userPicker}
+        {userFirst && <UserDirectory
+          selectedId={subjects[0]}
+          disabled={saving}
+          revision={directoryRevision}
+          onSelect={(userId) => {
+            setSubjects([userId])
+            setNotice('')
+          }}
+        />}
         <label className="grid gap-1">Organization scope
           <select className="input-field" value={scope} disabled={saving} onChange={(event) => {
             setScope(event.target.value)
