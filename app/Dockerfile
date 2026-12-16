@@ -10,6 +10,9 @@ RUN npm ci || npm install
 # Copy application code
 COPY . .
 
+ARG SEXTANT_GIT_SHA
+RUN if [ -n "$SEXTANT_GIT_SHA" ]; then printf '{"sha":"%s"}\n' "$SEXTANT_GIT_SHA" > public/version.json; fi
+
 # Expose port
 EXPOSE 3000
 

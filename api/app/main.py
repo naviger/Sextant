@@ -1,3 +1,4 @@
+import os
 from fastapi import FastAPI
 from fastapi import Request
 from fastapi.middleware.cors import CORSMiddleware
@@ -153,7 +154,8 @@ async def version():
     """Get API version."""
     return {
         "version": "1.0.0",
-        "environment": settings.ENVIRONMENT
+        "environment": settings.ENVIRONMENT,
+        "sha": os.environ.get("SEXTANT_GIT_SHA") or None,
     }
 
 

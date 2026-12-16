@@ -11,6 +11,7 @@ import { AdministrationGeneral } from './pages/AdministrationGeneral'
 import { AdministrationContentControl } from './pages/AdministrationContentControl'
 import { AdministrationRules } from './pages/AdministrationRules'
 import { AdministrationWorkflows } from './pages/AdministrationWorkflows'
+import { AlignmentAccess } from './pages/AlignmentAccess'
 import { AdministrationUsers } from './pages/AdministrationUsers'
 import { AdministrationHierarchy } from './pages/AdministrationHierarchy'
 import { AdministrationStrategicGroups } from './pages/AdministrationStrategicGroups'
@@ -123,6 +124,10 @@ function App() {
                 <AdministrationWorkflows />
               </ProtectedRoute>
             }
+          />
+          <Route
+            path="/administration/alignment-access"
+            element={<ProtectedRoute requiredRole="admin"><AlignmentAccess /></ProtectedRoute>}
           />
           <Route
             path="/administration/users"

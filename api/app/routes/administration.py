@@ -5,7 +5,9 @@ import io
 import re
 
 from fastapi import APIRouter, Depends, HTTPException, status
-from pydantic import TypeAdapter
+from pydantic import BaseModel, TypeAdapter
+
+from app.services.alignment_access import AlignmentRole, COLLECTION as ALIGNMENT_ACCESS, assignment_key, assignments, scope_roles
 
 from app.core.database import get_db
 from app.core.security import User, get_current_active_user
@@ -3035,17 +3037,80 @@ def _active_corporate_scope(organizations, organization_id, organization_type):
     return root_id if root.get("organization_type") == "Corporate" else None
 
 
-def _objective_alignment(db, cycle_id, objective_id, user, site_ids=None):
+def active_organization_scope(organizations, organization_id):
+    if not organization_id or not organizations.has(organization_id):
+        return None
+    organization_type = organizations.get(organization_id).get("organization_type")
+    if organization_type not in {"Corporate", "Site"}:
+        return None
+    return _active_corporate_scope(organizations, organization_id, organization_type)
+
+
+class AlignmentAssignment(BaseModel):
+    organization_id: str
+    subject_id: str
+    role: AlignmentRole
+
+
+class AlignmentAssignmentUpdate(BaseModel):
+    role: AlignmentRole
+
+
+@router.get("/organizations/{organization_id}/alignment-access", response_model=list[AlignmentAssignment])
+async def list_alignment_access(
+    organization_id: str, db=Depends(get_db), user: User = Depends(get_current_active_user),
+):
+    _user_can_manage_organization(user)
+    return list(assignments(db, {"organization_id": organization_id}))
+
+
+@router.put("/organizations/{organization_id}/alignment-access/{subject_id}", response_model=AlignmentAssignment)
+async def set_alignment_access(
+    organization_id: str, subject_id: str, payload: AlignmentAssignmentUpdate,
+    db=Depends(get_db), user: User = Depends(get_current_active_user),
+):
+    _user_can_manage_organization(user)
+    if not active_organization_scope(_collection(db, "organizations"), organization_id):
+        raise HTTPException(status_code=404, detail="Active organization scope not found")
+    key = assignment_key(organization_id, subject_id)
+    record = {"_key": key, "organization_id": organization_id, "subject_id": subject_id, "role": payload.role}
+    collection = _collection(db, ALIGNMENT_ACCESS)
+    collection.insert(record, overwrite_mode="replace")
+    return record
+
+
+@router.delete("/organizations/{organization_id}/alignment-access/{subject_id}", status_code=204)
+async def revoke_alignment_access(
+    organization_id: str, subject_id: str, db=Depends(get_db), user: User = Depends(get_current_active_user),
+):
+    _user_can_manage_organization(user)
+    collection = _collection(db, ALIGNMENT_ACCESS)
+    collection.delete(assignment_key(organization_id, subject_id), ignore_missing=True)
+
+
+def _objective_alignment(db, cycle_id, objective_id, user, site_ids=None, organization_id=None):
     roles = set(user.roles)
     organizations = _collection(db, "organizations")
-    organization_id = user.organization_id
-    corporate_id = None
-    scope = "Corporate"
-    if "corporate_alignment" in roles:
-        corporate_id = _active_corporate_scope(organizations, organization_id, scope)
-    if not corporate_id and site_ids is None and "site_alignment" in roles:
-        scope = "Site"
-        corporate_id = _active_corporate_scope(organizations, organization_id, scope)
+    scoped_roles = scope_roles(db, user.id)
+    if scoped_roles or organization_id is not None:
+        if organization_id is None and len(scoped_roles) == 1:
+            organization_id = next(iter(scoped_roles))
+        assignment = scoped_roles.get(organization_id)
+        if not assignment:
+            raise HTTPException(status_code=403, detail="Select an organization where you have an alignment assignment")
+        corporate_id = active_organization_scope(organizations, organization_id)
+        scope = "Corporate" if corporate_id == organization_id else "Site"
+        if site_ids is not None and (scope != "Corporate" or assignment != "owner"):
+            raise HTTPException(status_code=403, detail="A Corporate Owner can update this objective mapping")
+    else:
+        organization_id = user.organization_id
+        corporate_id = None
+        scope = "Corporate"
+        if "corporate_alignment" in roles:
+            corporate_id = _active_corporate_scope(organizations, organization_id, scope)
+        if not corporate_id and site_ids is None and "site_alignment" in roles:
+            scope = "Site"
+            corporate_id = _active_corporate_scope(organizations, organization_id, scope)
     if not corporate_id:
         raise HTTPException(status_code=403, detail="An active alignment role and organization assignment are required")
 
@@ -3087,19 +3152,20 @@ def _objective_alignment(db, cycle_id, objective_id, user, site_ids=None):
 @router.get("/planning-cycles/{cycle_id}/strategic-objectives/{objective_id}/alignment",
             response_model=ObjectiveAlignmentResponse)
 async def get_objective_alignment(
-    cycle_id: str, objective_id: str, db=Depends(get_db),
+    cycle_id: str, objective_id: str, organization_id: Optional[str] = None, db=Depends(get_db),
     current_user: User = Depends(get_current_active_user),
 ):
-    return _objective_alignment(db, cycle_id, objective_id, current_user)
+    return _objective_alignment(db, cycle_id, objective_id, current_user, organization_id=organization_id)
 
 
 @router.put("/planning-cycles/{cycle_id}/strategic-objectives/{objective_id}/alignment",
             response_model=ObjectiveAlignmentResponse)
 async def update_objective_alignment(
-    cycle_id: str, objective_id: str, payload: ObjectiveAlignmentUpdate, db=Depends(get_db),
+    cycle_id: str, objective_id: str, payload: ObjectiveAlignmentUpdate,
+    organization_id: Optional[str] = None, db=Depends(get_db),
     current_user: User = Depends(get_current_active_user),
 ):
-    return _objective_alignment(db, cycle_id, objective_id, current_user, payload.site_organization_ids)
+    return _objective_alignment(db, cycle_id, objective_id, current_user, payload.site_organization_ids, organization_id)
 
 
 @router.put("/planning-cycles/{cycle_id}/strategic-objectives/{objective_id}", response_model=StrategicObjectiveResponse)

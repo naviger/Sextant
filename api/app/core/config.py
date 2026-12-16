@@ -25,6 +25,8 @@ class Settings(BaseSettings):
     KEYCLOAK_REALM: str = "sextant"
     KEYCLOAK_CLIENT_ID: str = "sextant-api"
     KEYCLOAK_CLIENT_SECRET: str = ""
+    KEYCLOAK_DIRECTORY_CLIENT_ID: str = "sextant-user-directory"
+    KEYCLOAK_DIRECTORY_CLIENT_SECRET: str = ""
     ALIGNMENT_ORGANIZATION_ASSIGNMENTS: dict[str, str] = {}
     
     # Security

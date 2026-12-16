@@ -879,3 +879,12 @@ export const updateCapabilityAssessment = async (
 ): Promise<CapabilityAssessment> => {
   return put<CapabilityAssessment>(`/api/v1/capabilities/${capabilityId}/assessments/${assessmentId}`, payload)
 }
+
+export type SextantDirectoryUser = { id: string; name: string; username: string }
+
+export const searchUserDirectory = ({ query, ids }: { query?: string; ids?: string[] }): Promise<SextantDirectoryUser[]> => {
+  const params = new URLSearchParams()
+  if (query) params.set('q', query)
+  ids?.forEach((id) => params.append('ids', id))
+  return get(`/api/v1/users/directory?${params}`)
+}

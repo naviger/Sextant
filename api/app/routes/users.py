@@ -12,7 +12,34 @@ from app.schemas import (
 from app.core.database import get_db
 from app.core.config import settings
 
+from app.services.user_directory import DirectoryUnavailable, find_keycloak_users
+from pydantic import BaseModel
+
 router = APIRouter(prefix="/api/v1/users", tags=["users"])
+
+
+class DirectoryUser(BaseModel):
+    id: str
+    name: str
+    username: str
+
+
+def directory_user(document) -> DirectoryUser:
+    username = document.get("username") or ""
+    full_name = " ".join(filter(None, (document.get("first_name"), document.get("last_name"))))
+    return DirectoryUser(id=document["_key"], name=document.get("display_name") or full_name or username,
+                         username=username)
+
+
+def _register_signed_in_user(db, user):
+    collection = _get_or_create_collection(db, "users")
+    # Preserve profile settings and existing creation times on subsequent sign-ins.
+    if not collection.has(user.id):
+        collection.insert({
+            "_key": user.id, "username": user.username, "email": user.email,
+            "first_name": user.first_name, "last_name": user.last_name, "roles": user.roles,
+            "is_active": True, "created_at": _utc_now_iso(), "updated_at": _utc_now_iso(),
+        }, overwrite_mode="ignore")
 
 
 def _utc_now_iso() -> str:
@@ -67,6 +94,40 @@ async def get_current_user_profile(
         roles=current_user.roles,
         is_active=current_user.is_active,
     )
+
+
+@router.get("/directory", response_model=list[DirectoryUser])
+def search_user_directory(
+    q: str = Query(default="", max_length=100),
+    ids: list[str] = Query(default=[], max_length=25),
+    db=Depends(get_db), current_user: User = Depends(get_current_active_user),
+):
+    if "admin" not in current_user.roles:
+        raise HTTPException(status_code=403, detail="User directory access is restricted")
+
+    if settings.KEYCLOAK_DIRECTORY_CLIENT_SECRET:
+        try:
+            users = find_keycloak_users(q.strip(), ids, None)
+        except DirectoryUnavailable as error:
+            raise HTTPException(status_code=503, detail=str(error)) from error
+        return [
+            directory_user({"_key": user["id"], "username": user["username"],
+                            "first_name": user.get("firstName"), "last_name": user.get("lastName")})
+            for user in users
+        ]
+
+    _get_or_create_collection(db, "users")
+    rows = db.aql.execute("""
+        FOR user IN users
+          FILTER user.is_active != false AND user.username != null
+          FILTER LENGTH(@ids) == 0 OR user._key IN @ids
+          LET fullName = CONCAT_SEPARATOR(" ", user.first_name, user.last_name)
+          FILTER @q == "" OR CONTAINS(LOWER(CONCAT_SEPARATOR(" ", user.username, fullName, user.display_name, user.email)), @q)
+          SORT LOWER(NOT_NULL(user.display_name, user.username)), user._key
+          LIMIT 25
+          RETURN KEEP(user, "_key", "username", "display_name", "first_name", "last_name")
+    """, bind_vars={"q": q.strip().casefold(), "ids": ids})
+    return [directory_user(row) for row in rows]
 
 
 @router.get("/{user_id}", response_model=UserResponse)
@@ -198,6 +259,8 @@ async def create_user_event(
 ) -> UserActivityEventResponse:
     """Record explicit client-side user action events."""
     try:
+        if event.action == "session_authenticated":
+            _register_signed_in_user(db, current_user)
         activity_collection = _get_or_create_collection(db, "user_activity")
         created_at = datetime.utcnow()
         event_key = f"{current_user.id}-{int(created_at.timestamp() * 1000)}"

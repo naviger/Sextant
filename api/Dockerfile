@@ -2,6 +2,9 @@ FROM python:3.11-slim
 
 WORKDIR /app
 
+ARG SEXTANT_GIT_SHA
+ENV SEXTANT_GIT_SHA=${SEXTANT_GIT_SHA}
+
 # Install system dependencies
 RUN apt-get update && apt-get install -y \
     gcc \
