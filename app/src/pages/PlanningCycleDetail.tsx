@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useState } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { LoginButton } from '../components/LoginButton'
 import { MainMenu } from '../components/MainMenu'
+import { CycleParticipation } from '../components/CycleParticipation'
 import {
   addPlanningCycleParticipant,
   attachAgreementToInitiative,
@@ -2157,47 +2158,51 @@ export const PlanningCycleDetail: React.FC = () => {
             </form>
           )}
 
-          {activeTab === 'participants' && (
+          {activeTab === 'participants' && cycleId && cycle && (
             <div className="mt-6 space-y-6">
-              <form className="flex flex-wrap items-end gap-3" onSubmit={handleAddParticipant}>
-                <div>
-                  <label className="section-kicker mb-2 block" htmlFor="participant-type">Participant Type</label>
-                  <select
-                    id="participant-type"
-                    className="input-field"
-                    value={participantTypeToAdd}
-                    onChange={(event) => {
-                      const value = event.target.value as 'organization' | 'strategic_group'
-                      setParticipantTypeToAdd(value)
-                      setParticipantIdToAdd('')
-                    }}
-                  >
-                    <option value="organization">Organization</option>
-                    <option value="strategic_group">Strategic Group</option>
-                  </select>
-                </div>
+              <CycleParticipation cycleId={cycleId} status={cycle.status} participants={participants} />
+              {!['Completed', 'Archived'].includes(cycle.status) && (
+                <form className="flex flex-wrap items-end gap-3" onSubmit={handleAddParticipant}>
+                  <div>
+                    <label className="section-kicker mb-2 block" htmlFor="participant-type">Participant Type</label>
+                    <select
+                      id="participant-type"
+                      className="input-field"
+                      value={participantTypeToAdd}
+                      onChange={(event) => {
+                        const value = event.target.value as 'organization' | 'strategic_group'
+                        setParticipantTypeToAdd(value)
+                        setParticipantIdToAdd('')
+                      }}
+                    >
+                      <option value="organization">Organization</option>
+                      <option value="strategic_group">Strategic Group</option>
+                    </select>
+                  </div>
 
-                <div className="min-w-[280px] flex-1">
-                  <label className="section-kicker mb-2 block" htmlFor="participant-id">Participating Organizations</label>
-                  <select
-                    id="participant-id"
-                    className="input-field"
-                    value={participantIdToAdd}
-                    onChange={(event) => setParticipantIdToAdd(event.target.value)}
-                  >
-                    <option value="">Select participant</option>
-                    {participantOptions.map((participant) => (
-                      <option key={participant.id} value={participant.id}>
-                        {participant.name}
-                      </option>
-                    ))}
-                  </select>
-                </div>
+                  <div className="min-w-[280px] flex-1">
+                    <label className="section-kicker mb-2 block" htmlFor="participant-id">Participating Organizations</label>
+                    <select
+                      id="participant-id"
+                      className="input-field"
+                      value={participantIdToAdd}
+                      onChange={(event) => setParticipantIdToAdd(event.target.value)}
+                    >
+                      <option value="">Select participant</option>
+                      {participantOptions.map((participant) => (
+                        <option key={participant.id} value={participant.id}>
+                          {participant.name}
+                        </option>
+                      ))}
+                    </select>
+                  </div>
 
-                <button className="button-primary" type="submit" disabled={!participantIdToAdd}>Add</button>
-              </form>
+                  <button className="button-primary" type="submit" disabled={!participantIdToAdd}>Add</button>
+                </form>
+              )}
 
               <div className="space-y-3">
+                <h3 className="font-semibold">Direct selections</h3>
                 {participants.length === 0 ? (
                   <p className="rounded-2xl border border-dashed border-slate-300 bg-slate-50 px-4 py-6 text-sm text-slate-600">
                     No participants assigned yet.
@@ -2212,13 +2217,15 @@ export const PlanningCycleDetail: React.FC = () => {
                           {participant.participant_status ? ` • ${participant.participant_status}` : ''}
                         </p>
                       </div>
-                      <button
-                        type="button"
-                        className="button-secondary text-rose-700 hover:border-rose-200 hover:bg-rose-50"
-                        onClick={() => void handleRemoveParticipant(participant)}
-                      >
-                        Remove
-                      </button>
+                      {!['Completed', 'Archived'].includes(cycle.status) && (
+                        <button
+                          type="button"
+                          className="button-secondary text-rose-700 hover:border-rose-200 hover:bg-rose-50"
+                          onClick={() => void handleRemoveParticipant(participant)}
+                        >
+                          Remove
+                        </button>
+                      )}
                     </div>
                   ))
                 )}

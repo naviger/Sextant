@@ -313,6 +313,20 @@ export interface PlanningCycleParticipant {
   created_at?: string | null
 }
 
+export interface PlanningCycleParticipation {
+  mode: 'live' | 'snapshot' | 'unrecorded'
+  recorded_at?: string | null
+  accountable_owner_name?: string | null
+  organizations: {
+    organization_id: string
+    name: string
+    active: boolean
+    sources: { kind: 'owner' | 'direct' | 'group'; group_name?: string | null; group_id?: string | null }[]
+    actors: { subject_id: string; name: string; role: 'owner' | 'reviewer' }[]
+  }[]
+  groups: { id: string; name: string; active: boolean; active_member_count: number }[]
+}
+
 export interface PlanningCycleParticipantSuggestion {
   organization_id: string
   organization_name: string

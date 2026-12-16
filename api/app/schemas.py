@@ -221,6 +221,49 @@ class PlanningCycleParticipantResponse(BaseModel):
     created_at: Optional[datetime] = None
 
 
+class PlanningParticipationSource(BaseModel):
+    kind: Literal["owner", "direct", "group"]
+    group_id: Optional[str] = None
+    group_name: Optional[str] = None
+
+
+class PlanningParticipationOrganization(BaseModel):
+    organization_id: str
+    name: str
+    sources: list[PlanningParticipationSource]
+
+
+class PlanningParticipationGroup(BaseModel):
+    id: str
+    name: str
+    active: bool
+    active_member_count: int
+
+
+class PlanningParticipationRoster(BaseModel):
+    organizations: list[PlanningParticipationOrganization]
+    groups: list[PlanningParticipationGroup]
+
+
+class PlanningParticipationActor(BaseModel):
+    subject_id: str
+    name: str
+    role: Literal["owner", "reviewer"]
+
+
+class PlanningParticipationDetail(PlanningParticipationOrganization):
+    active: bool
+    actors: list[PlanningParticipationActor]
+
+
+class PlanningCycleParticipation(BaseModel):
+    mode: Literal["live", "snapshot", "unrecorded"]
+    recorded_at: Optional[datetime] = None
+    accountable_owner_name: Optional[str] = None
+    organizations: list[PlanningParticipationDetail]
+    groups: list[PlanningParticipationGroup]
+
+
 class PlanningCycleParticipantSuggestionResponse(BaseModel):
     """Suggested planning cycle participant inferred from active strategic relationships."""
     organization_id: str
