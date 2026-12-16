@@ -12,6 +12,7 @@ import {
   PlanningCycleReadiness,
   PlanningCycleSetup,
   PlanningCycleParticipant,
+  PlanningCycleParticipation,
   PlanningCycleParticipantSuggestion,
   StrategyReview,
   StrategyReviewCreate,
@@ -356,6 +357,9 @@ export const updatePlanningCycle = async (
 export const archivePlanningCycle = async (cycleId: string): Promise<PlanningCycle> => {
   return patch<PlanningCycle>(`/api/v1/planning-cycles/${cycleId}/archive`)
 }
+
+export const getPlanningCycleParticipation = (cycleId: string): Promise<PlanningCycleParticipation> =>
+  get(`/api/v1/planning-cycles/${encodeURIComponent(cycleId)}/participation`)
 
 export const getPlanningCycleParticipants = async (cycleId: string): Promise<PlanningCycleParticipant[]> => {
   return get<PlanningCycleParticipant[]>(`/api/v1/planning-cycles/${cycleId}/participants`)

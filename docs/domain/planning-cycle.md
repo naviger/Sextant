@@ -36,6 +36,14 @@ PlanningCycle fields:
 
 Planning Cycle belongs to Organization through OwnerOrganizationId.
 
+## Participation and representation
+
+An organization can participate as the cycle owner, through a direct selection, or through an active strategic group. The Participants view shows each reason. Removing a group membership removes only that route into the cycle. Direct selections and other group memberships still count.
+
+Draft and open cycles use current group membership. Completion or archival records the roster and participation reasons at that time. Later group changes leave that recorded roster intact. A closed cycle created before roster recording shows its owner and direct selections with a historical coverage notice.
+
+The accountable owner is responsible for the cycle. The Participants view separately shows current Alignment Access assignments for each organization. Corporate Owners can update objective alignment. Site Owners and Reviewers can see objectives mapped to their Site. Cycle editing requires planning administration permissions.
+
 ## Future artifact scope
 
 Planning Cycle is a container. It does not contain strategy itself.

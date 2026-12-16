@@ -753,6 +753,76 @@ class TestAdministrationRoutes:
         assert client.put(url, json={**payload, "expected_updated_at": "2000-01-01T00:00:00Z"}).status_code == 409
         assert client.get(f"{base}/{draft['id']}").json()["updated_at"] == draft["updated_at"]
 
+    def test_cycle_participation_explains_live_sources_and_freezes_the_closed_roster(self):
+        organizations = fake_db.collection("organizations")
+        for key, kind, parent in (
+            ("corp", "Corporate", None), ("site", "Site", "corp"),
+            ("group-only", "Site", "corp"), ("inactive", "Site", "corp"),
+        ):
+            organizations.insert({"_key": key, "name": key, "organization_type": kind,
+                                  "parent_organization_id": parent,
+                                  "status": "archived" if key == "inactive" else "active"})
+        fake_db.collection("strategic_groups").insert({"_key": "council", "name": "Council", "status": "Active"})
+        memberships = fake_db.collection("strategic_group_memberships")
+        for key in ("site", "group-only", "inactive"):
+            memberships.insert({"_key": key, "organization_id": key, "strategic_group_id": "council"})
+        fake_db.collection("users").insert({"_key": "reviewer", "display_name": "Site Reviewer"})
+        fake_db.collection("alignment_access").insert({
+            "_key": "assignment", "subject_id": "reviewer", "organization_id": "site", "role": "reviewer",
+        })
+        base = "/api/v1/planning-cycles"
+        cycle = client.post(base, json={"name": "Participation", "owner_organization_id": "corp", "status": "Planning"}).json()
+        url = f"{base}/{cycle['id']}"
+        for kind, key in (("organization", "site"), ("strategic_group", "council")):
+            assert client.post(f"{url}/participants", json={"participant_type": kind, "participant_id": key}).status_code == 200
+
+        def participants():
+            payload = client.get(f"{url}/participation").json()
+            return payload, {row["organization_id"]: row for row in payload["organizations"]}
+
+        roster, rows = participants()
+        assert roster["mode"] == "live"
+        assert set(rows) == {"corp", "site", "group-only"}
+        assert [source["kind"] for source in rows["corp"]["sources"]] == ["owner"]
+        assert [source["kind"] for source in rows["site"]["sources"]] == ["direct", "group"]
+        assert rows["site"]["actors"] == [{"subject_id": "reviewer", "name": "Site Reviewer", "role": "reviewer"}]
+        assert roster["groups"][0]["active_member_count"] == 2
+
+        memberships.delete("site")
+        memberships.delete("group-only")
+        _, rows = participants()
+        assert set(rows) == {"corp", "site"}
+        assert [source["kind"] for source in rows["site"]["sources"]] == ["direct"]
+
+        memberships.insert({"_key": "group-only", "organization_id": "group-only", "strategic_group_id": "council"})
+        assert client.put(url, json={"status": "Completed"}).status_code == 200
+        memberships.delete("group-only")
+        roster, rows = participants()
+        assert roster["mode"] == "snapshot"
+        assert roster["recorded_at"]
+        assert rows["group-only"]["sources"][0]["group_name"] == "Council"
+        assert client.delete(f"{url}/participants/organization/site").status_code == 409
+        assert client.patch(f"{url}/archive").status_code == 200
+        assert participants()[0] == roster
+        fake_db.collection("alignment_access").delete("assignment")
+        assert participants()[1]["site"]["actors"] == []
+
+    def test_legacy_closed_cycle_does_not_treat_current_group_membership_as_history(self):
+        organizations = fake_db.collection("organizations")
+        organizations.insert({"_key": "corp", "name": "Corporate", "status": "active"})
+        fake_db.collection("planning_cycles").insert({
+            "_key": "legacy", "name": "Legacy", "owner_organization_id": "corp", "status": "Archived",
+        })
+        fake_db.collection("planning_cycle_participants").insert({
+            "_key": "legacy-group", "planning_cycle_id": "legacy", "participant_type": "strategic_group",
+            "participant_id": "council",
+        })
+        payload = client.get("/api/v1/planning-cycles/legacy/participation").json()
+        assert payload["mode"] == "unrecorded"
+        assert payload["recorded_at"] is None
+        assert [row["organization_id"] for row in payload["organizations"]] == ["corp"]
+        assert payload["groups"] == []
+
     def test_add_and_remove_planning_cycle_participants(self):
         fake_db.collection("organizations").insert(
             {

@@ -13,6 +13,7 @@ from fastapi import APIRouter, Depends, HTTPException, status
 from pydantic import BaseModel, TypeAdapter
 
 from app.services.alignment_access import AlignmentRole, COLLECTION as ALIGNMENT_ACCESS, assignment_key, assignments, scope_roles
+from app.services.planning_participation import is_closed, resolve_roster
 from app.services.user_directory import DirectoryUnavailable, find_keycloak_users
 
 from app.core.config import settings
@@ -27,6 +28,10 @@ from app.schemas import (
     PlanningCycleCreate,
     PlanningCycleParticipantCreate,
     PlanningCycleParticipantResponse,
+    PlanningCycleParticipation,
+    PlanningParticipationActor,
+    PlanningParticipationDetail,
+    PlanningParticipationRoster,
     PlanningCycleParticipantSuggestionResponse,
     PlanningCycleResponse,
     PlanningCycleSetup,
@@ -1893,8 +1898,10 @@ def _planning_setup_checks(db, payload, accountable_owner_name):
 
 
 @contextmanager
-def _planning_setup_transaction(db):
+def _planning_cycle_transaction(db, *, include_memberships=False):
     reference_collections = ["organizations", "strategic_groups"]
+    if include_memberships:
+        reference_collections.append("strategic_group_memberships")
     write_collections = ["planning_cycles", "planning_cycle_participants"]
     for collection_name in reference_collections + write_collections:
         _collection(db, collection_name)
@@ -1943,7 +1950,7 @@ def _save_planning_cycle_setup(db, current_user, payload, cycle_id=None):
     """Save a draft or open a ready cycle, with the participant roster in the same transaction."""
     _user_can_manage_organization(current_user)
     owner_id, owner_name = _accountable_cycle_owner(db, payload.owner_subject_id, current_user)
-    with _planning_setup_transaction(db) as transaction:
+    with _planning_cycle_transaction(db) as transaction:
         readiness, participants, unavailable = _planning_setup_checks(transaction, payload, owner_name)
         if payload.open_cycle and not readiness.ready:
             raise HTTPException(status_code=422, detail=" ".join(check.detail for check in readiness.checks if not check.passed))
@@ -2043,17 +2050,32 @@ async def get_planning_cycle(
     return _planning_cycle_from_doc(cycle, owner_name)
 
 
+def _planning_cycle_writer(db=Depends(get_db), current_user: User = Depends(get_current_active_user)):
+    _user_can_manage_organization(current_user)
+    with _planning_cycle_transaction(db, include_memberships=True) as transaction:
+        yield transaction
+
+
+def _update_cycle_roster_snapshot(db, existing, proposed):
+    if is_closed(proposed.get("status")) and not is_closed(existing.get("status")):
+        proposed["participation_snapshot"] = resolve_roster(
+            db, proposed, _active_planning_organization,
+        ).model_dump()
+        proposed["participation_recorded_at"] = proposed["updated_at"]
+    elif not is_closed(proposed.get("status")) and is_closed(existing.get("status")):
+        proposed["participation_snapshot"] = None
+        proposed["participation_recorded_at"] = None
+
+
 @router.put("/planning-cycles/{cycle_id}", response_model=PlanningCycleResponse)
 async def update_planning_cycle(
     cycle_id: str,
     payload: PlanningCycleUpdate,
-    db=Depends(get_db),
-    current_user: User = Depends(get_current_active_user),
+    db=Depends(_planning_cycle_writer),
 ):
     """Update a planning cycle."""
-    _user_can_manage_organization(current_user)
-    planning_cycles = _collection(db, "planning_cycles")
-    organizations = _collection(db, "organizations")
+    planning_cycles = db.collection("planning_cycles")
+    organizations = db.collection("organizations")
     if not planning_cycles.has(cycle_id):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Planning cycle not found")
 
@@ -2072,7 +2094,9 @@ async def update_planning_cycle(
             and _normalize(update_data.get("status", "draft")) not in {"draft", "archived"}):
         raise HTTPException(status_code=409, detail="Use Resume setup and the readiness check to open this draft.")
     update_data["updated_at"] = datetime.now(timezone.utc).isoformat()
-    planning_cycles.update({"_key": cycle_id, **existing, **update_data})
+    proposed = {**existing, **update_data, "_key": cycle_id}
+    _update_cycle_roster_snapshot(db, existing, proposed)
+    planning_cycles.update(proposed)
 
     stored = planning_cycles.get(cycle_id)
     owner_name = _resolve_owner_name(organizations, stored.get("owner_organization_id"))
@@ -2082,20 +2106,18 @@ async def update_planning_cycle(
 @router.patch("/planning-cycles/{cycle_id}/archive", response_model=PlanningCycleResponse)
 async def archive_planning_cycle(
     cycle_id: str,
-    db=Depends(get_db),
-    current_user: User = Depends(get_current_active_user),
+    db=Depends(_planning_cycle_writer),
 ):
     """Archive a planning cycle."""
-    _user_can_manage_organization(current_user)
-    planning_cycles = _collection(db, "planning_cycles")
-    organizations = _collection(db, "organizations")
+    planning_cycles = db.collection("planning_cycles")
+    organizations = db.collection("organizations")
     if not planning_cycles.has(cycle_id):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Planning cycle not found")
 
     cycle = planning_cycles.get(cycle_id)
-    cycle["status"] = "Archived"
-    cycle["updated_at"] = datetime.now(timezone.utc).isoformat()
-    planning_cycles.update({"_key": cycle_id, **cycle})
+    proposed = {**cycle, "_key": cycle_id, "status": "Archived", "updated_at": datetime.now(timezone.utc).isoformat()}
+    _update_cycle_roster_snapshot(db, cycle, proposed)
+    planning_cycles.update(proposed)
 
     owner_name = _resolve_owner_name(organizations, cycle.get("owner_organization_id"))
     return _planning_cycle_from_doc(planning_cycles.get(cycle_id), owner_name)
@@ -2295,6 +2317,50 @@ async def update_strategy_review(
     return _strategy_review_from_doc(reviews.get(review_id))
 
 
+@router.get("/planning-cycles/{cycle_id}/participation", response_model=PlanningCycleParticipation)
+async def get_planning_cycle_participation(
+    cycle_id: str, db=Depends(get_db), current_user: User = Depends(get_current_active_user),
+):
+    """Show participation reasons, recorded or live membership, and current scoped roles."""
+    _user_can_manage_organization(current_user)
+    planning_cycles = _collection(db, "planning_cycles")
+    if not planning_cycles.has(cycle_id):
+        raise HTTPException(status_code=404, detail="Planning cycle not found")
+
+    cycle = planning_cycles.get(cycle_id)
+    organizations = _collection(db, "organizations")
+    if is_closed(cycle.get("status")) and cycle.get("participation_snapshot") is not None:
+        mode = "snapshot"
+        roster = PlanningParticipationRoster.model_validate(cycle["participation_snapshot"])
+    else:
+        mode = "unrecorded" if is_closed(cycle.get("status")) else "live"
+        for name in ("planning_cycle_participants", "strategic_groups", "strategic_group_memberships"):
+            _collection(db, name)
+        roster = resolve_roster(db, cycle, _active_planning_organization, include_group_members=mode == "live")
+
+    users = _collection(db, "users")
+    details = []
+    for row in roster.organizations:
+        active = _active_planning_organization(organizations, row.organization_id)
+        actors = []
+        for assignment in assignments(db, {"organization_id": row.organization_id}):
+            subject = assignment["subject_id"]
+            profile = users.get(subject) if users.has(subject) else {}
+            name = profile.get("display_name") or " ".join(filter(None, (profile.get("first_name"), profile.get("last_name"))))
+            actors.append(PlanningParticipationActor(
+                subject_id=subject, name=name or profile.get("username") or subject, role=assignment["role"],
+            ))
+        details.append(PlanningParticipationDetail(
+            **row.model_dump(), active=active,
+            actors=sorted(actors, key=lambda actor: (actor.role, actor.name.casefold(), actor.subject_id)),
+        ))
+
+    return PlanningCycleParticipation(
+        mode=mode, recorded_at=cycle.get("participation_recorded_at") if mode == "snapshot" else None,
+        accountable_owner_name=cycle.get("accountable_owner_name"), organizations=details, groups=roster.groups,
+    )
+
+
 @router.get("/planning-cycles/{cycle_id}/participants", response_model=list[PlanningCycleParticipantResponse])
 async def list_planning_cycle_participants(
     cycle_id: str,
@@ -2346,18 +2412,18 @@ async def list_planning_cycle_participants(
 async def add_planning_cycle_participant(
     cycle_id: str,
     payload: PlanningCycleParticipantCreate,
-    db=Depends(get_db),
-    current_user: User = Depends(get_current_active_user),
+    db=Depends(_planning_cycle_writer),
 ):
     """Add an organization or strategic group as a planning cycle participant."""
-    _user_can_manage_organization(current_user)
-    planning_cycles = _collection(db, "planning_cycles")
-    participants = _collection(db, "planning_cycle_participants")
-    organizations = _collection(db, "organizations")
-    strategic_groups = _collection(db, "strategic_groups")
+    planning_cycles = db.collection("planning_cycles")
+    participants = db.collection("planning_cycle_participants")
+    organizations = db.collection("organizations")
+    strategic_groups = db.collection("strategic_groups")
 
     if not planning_cycles.has(cycle_id):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Planning cycle not found")
+    if is_closed(planning_cycles.get(cycle_id).get("status")):
+        raise HTTPException(status_code=409, detail="Completed or archived cycles keep their recorded participant roster.")
 
     participant_type = _normalize(payload.participant_type)
     if participant_type not in {"organization", "strategic_group"}:
@@ -2409,18 +2475,18 @@ async def remove_planning_cycle_participant(
     cycle_id: str,
     participant_type: str,
     participant_id: str,
-    db=Depends(get_db),
-    current_user: User = Depends(get_current_active_user),
+    db=Depends(_planning_cycle_writer),
 ):
     """Remove a participant assignment from a planning cycle."""
-    _user_can_manage_organization(current_user)
-    planning_cycles = _collection(db, "planning_cycles")
-    participants = _collection(db, "planning_cycle_participants")
-    organizations = _collection(db, "organizations")
-    strategic_groups = _collection(db, "strategic_groups")
+    planning_cycles = db.collection("planning_cycles")
+    participants = db.collection("planning_cycle_participants")
+    organizations = db.collection("organizations")
+    strategic_groups = db.collection("strategic_groups")
 
     if not planning_cycles.has(cycle_id):
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Planning cycle not found")
+    if is_closed(planning_cycles.get(cycle_id).get("status")):
+        raise HTTPException(status_code=409, detail="Completed or archived cycles keep their recorded participant roster.")
 
     normalized_type = _normalize(participant_type)
     if normalized_type not in {"organization", "strategic_group"}:
