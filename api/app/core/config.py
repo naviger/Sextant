@@ -1,3 +1,4 @@
+from pydantic import Field
 from pydantic_settings import BaseSettings
 from typing import List
 import json
@@ -29,6 +30,9 @@ class Settings(BaseSettings):
     KEYCLOAK_DIRECTORY_CLIENT_SECRET: str = ""
     ALIGNMENT_ORGANIZATION_ASSIGNMENTS: dict[str, str] = {}
     
+    # Research evidence
+    RESEARCH_CAPTURE_RETENTION_DAYS: int = Field(default=365, ge=1, le=36500)
+
     # Security
     JWT_ALGORITHM: str = "RS256"
     JWT_EXPIRATION_HOURS: int = 24
