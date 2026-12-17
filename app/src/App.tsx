@@ -19,6 +19,7 @@ import { AdministrationStrategicGroups } from './pages/AdministrationStrategicGr
 import { StrategyPlanningCycles } from './pages/StrategyPlanningCycles'
 import { PlanningCycleDetail } from './pages/PlanningCycleDetail'
 import { Capabilities } from './pages/Capabilities'
+import { ResearchLibrary } from './pages/ResearchLibrary'
 import { StrategyDashboard } from './pages/StrategyDashboard'
 import './index.css'
 
@@ -30,6 +31,7 @@ function App() {
         <Routes>
           <Route path="/" element={<Navigate to="/login" replace />} />
           <Route path="/login" element={<Login />} />
+          <Route path="/strategy/research-workspaces" element={<ProtectedRoute><ResearchLibrary /></ProtectedRoute>} />
           <Route
             path="/dashboard"
             element={

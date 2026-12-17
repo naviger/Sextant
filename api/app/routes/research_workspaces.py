@@ -235,6 +235,7 @@ def _attachments(db, workspace: dict, user: User) -> list[dict]:
         fields = {key: row[key] for key in ("source_id", "excerpt", "locator")}
         results.append(fields | {
             "title": source["title"], "url": source.get("url"), "read_error": row.get("read_error"),
+            "archived": bool(source.get("archived")),
             "capture_version": row.get("capture_version"),
             "audience": row.get("audience", "personal"),
             "evidence_version": row.get("evidence_version"),
@@ -312,6 +313,8 @@ def _attach_source(workspace_id, payload, db, user, capture_version=None):
         existing = attachments.get(legacy_key)
         if existing:
             key = legacy_key
+    if source.get("archived") and (not existing or payload.refresh or capture_version):
+        raise HTTPException(409, "This source is archived.")
     fields = payload.model_dump(exclude={"refresh"})
     error = None
     if payload.refresh or not payload.excerpt:
@@ -411,15 +414,21 @@ def capture_workspace_source(
         resolved_url, kind, raw, text = capture.resolved_url, capture.content_type, capture.content, capture.text
         passages = capture.passages
         visibility = draft.visibility
-        source_id = register_source(draft, db, user).id
+        registered = register_source(draft, db, user)
+        if registered.archived:
+            raise HTTPException(409, "This source is archived.")
+        source_id = registered.id
         locator = "Captured source"
     if not text or "\0" in text:
         raise HTTPException(422, "The source contains no readable text.")
     if file is not None:
-        _collection(db, "research_sources").insert({
+        sources = _collection(db, "research_sources")
+        sources.insert({
             "_key": source_id, "title": title, "url": None, "owner_id": user.id,
             "visibility": visibility,
         }, overwrite_mode="ignore")
+        if sources.get(source_id).get("archived"):
+            raise HTTPException(409, "This source is archived.")
     first = next(iter(passages), {"text": text, "locator": locator})
     locator = first["locator"]
     digest = sha256(raw).hexdigest()

@@ -11,6 +11,7 @@ const BASE_MENU_ITEMS = [
 const DEFAULT_STRATEGY_SUBMENU_ITEMS = [
   { label: 'Planning Cycles', to: '/strategy/planning-cycles' },
   { label: 'Capabilities', to: '/strategy/capabilities' },
+  { label: 'Research', to: '/strategy/research-workspaces' },
 ]
 
 const DEFAULT_ADMIN_SUBMENU_ITEMS = [

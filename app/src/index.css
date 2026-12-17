@@ -170,3 +170,8 @@ body {
   font-family: 'IBM Plex Mono', ui-monospace, SFMono-Regular, Menlo, monospace;
   letter-spacing: -0.04em;
 }
+
+.page-frame {
+  height: 100vh;
+  height: 100dvh;
+}
