@@ -35,6 +35,8 @@ class SourceSummary(BaseModel):
     id: str
     title: str
     visibility: Visibility
+    archived: bool = False
+    can_archive: bool = False
 
 
 class CitationCreate(BaseModel):
@@ -52,8 +54,9 @@ def _key(*parts: str) -> str:
     return sha256(json.dumps(parts).encode()).hexdigest()
 
 
-def _source_summary(source: dict) -> SourceSummary:
-    return SourceSummary(id=source["_key"], title=source["title"], visibility=source["visibility"])
+def _source_summary(source: dict, user: User) -> SourceSummary:
+    return SourceSummary(id=source["_key"], title=source["title"], visibility=source["visibility"],
+                         archived=bool(source.get("archived")), can_archive=source["owner_id"] == user.id)
 
 
 def _read_source(db, source_id: str, user: User, shared_only: bool = False) -> dict:
@@ -75,13 +78,14 @@ def register_source(payload: SourceCreate, db=Depends(get_db), user: User = Depe
         "_key": source_id, "title": payload.title, "url": url,
         "visibility": payload.visibility, "owner_id": user.id,
     }, overwrite_mode="ignore")
-    return _source_summary(sources.get(source_id))
+    return _source_summary(sources.get(source_id), user)
 
 
 @router.get("/research/sources", response_model=list[SourceSummary])
 def search_sources(
     q: Annotated[str, Query(max_length=250)] = "",
     shared_only: bool = False,
+    archived: bool = False,
     db=Depends(get_db),
     user: User = Depends(get_current_active_user),
 ):
@@ -89,12 +93,27 @@ def search_sources(
     sources = db.aql.execute("""
         FOR source IN research_sources
             FILTER source.visibility == "shared" OR (!@shared_only AND source.owner_id == @owner)
+            FILTER @archived ? (source.archived == true AND source.owner_id == @owner) : source.archived != true
             FILTER @query == "" OR CONTAINS(LOWER(source.title), @query) OR CONTAINS(LOWER(NOT_NULL(source.url, "")), @query)
             SORT LOWER(source.title), source._key
             LIMIT 50
             RETURN source
-    """, bind_vars={"owner": user.id, "query": q.strip().lower(), "shared_only": shared_only})
-    return [_source_summary(source) for source in sources]
+    """, bind_vars={"owner": user.id, "query": q.strip().lower(), "shared_only": shared_only, "archived": archived})
+    return [_source_summary(source, user) for source in sources]
+
+
+@router.get("/research/sources/{source_id}", response_model=SourceSummary)
+def source_details(source_id: SourceId, db=Depends(get_db), user: User = Depends(get_current_active_user)):
+    return _source_summary(_read_source(db, source_id, user), user)
+
+
+@router.put("/research/sources/{source_id}/archive", response_model=SourceSummary)
+def archive_source(source_id: SourceId, db=Depends(get_db), user: User = Depends(get_current_active_user)):
+    source = _read_source(db, source_id, user)
+    if source["owner_id"] != user.id:
+        raise HTTPException(403, "Only the source owner can archive it.")
+    _collection(db, "research_sources").update({"_key": source_id, "archived": True})
+    return _source_summary(source | {"archived": True}, user)
 
 
 @router.get("/research/sources/{source_id}/url")

@@ -60,7 +60,8 @@ def test_catalog_visibility_and_driver_citation_reuse(monkeypatch):
         assert shared in browse_ids
         assert private not in browse_ids
         assert client.get(catalog, params={"q": token, "shared_only": True}).json() == [
-            {"id": shared, "title": f"Report {token}", "visibility": "shared"},
+            {"id": shared, "title": f"Report {token}", "visibility": "shared",
+             "archived": False, "can_archive": False},
         ]
         assert client.get(f"{catalog}/{private}/url").status_code == 404
         response = client.get(f"{catalog}/{shared}/url")
@@ -73,6 +74,41 @@ def test_catalog_visibility_and_driver_citation_reuse(monkeypatch):
         for source_id in source_ids:
             db_client.get_collection("research_sources").delete(source_id)
         drivers.delete(driver_id)
+
+
+def test_source_archive_hides_discovery_and_preserves_authorized_links(monkeypatch):
+    token = uuid4().hex
+    owner = User(id=f"owner-{token}", username="owner", email="owner@example.test", roles=["admin"])
+    user = owner
+    monkeypatch.setitem(app.dependency_overrides, get_db, lambda: db_client.db)
+    monkeypatch.setitem(app.dependency_overrides, get_current_active_user, lambda: user)
+    client = TestClient(app)
+    root = "/api/v1/research"
+    url = f"https://example.test/archive-{token}"
+    source = client.post(f"{root}/sources", json={
+        "title": f"Shared archive fixture {token}", "url": url, "visibility": "shared",
+    }).json()["id"]
+    driver = f"driver-{token}"
+    db_client.get_collection("drivers").insert({"_key": driver, "planning_cycle_id": token})
+    citations = f"/api/v1/planning-cycles/{token}/drivers/{driver}/citations"
+    saved = client.post(citations, json={"source_id": source, "locator": "Section 1"})
+    assert saved.status_code == 200, saved.text
+    archive = f"{root}/sources/{source}/archive"
+    user = User(id=f"reader-{token}", username="reader", email="reader@example.test")
+    assert client.put(archive).status_code == 403
+    user = owner
+    assert client.put(archive).json()["archived"] is True
+    assert client.get(f"{root}/sources", params={"q": token}).json() == []
+    archived, = client.get(f"{root}/sources", params={"q": token, "archived": True}).json()
+    assert archived["id"] == source and archived["archived"]
+    assert client.get(citations).json() == [saved.json()]
+    assert client.get(f"{root}/sources/{source}/url").json() == {"url": url}
+    workspace = client.post(f"{root}/workspaces", json={"title": "Archive fixture"}).json()["id"]
+    assert client.put(f"{root}/workspaces/{workspace}/attachments", json={
+        "source_id": source, "excerpt": "Historical evidence.",
+    }).status_code == 409
+    user = User(id=f"reader-{token}", username="reader", email="reader@example.test")
+    assert client.get(f"{root}/sources", params={"q": token, "archived": True}).json() == []
 
 
 def test_workspace_uses_catalog_evidence_and_protects_user_context(monkeypatch):
