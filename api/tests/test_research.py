@@ -1295,13 +1295,27 @@ def test_url_capture_citation_survives_changes_and_retention(monkeypatch):
     assert client.delete(original_path).status_code == 409
     response = client.post(f"{path}/conversation", data={"prompt": "Summarize the baseline in the attached source.", "model": "fixture"})
     assert response.status_code == 201, response.text
-    cited = response.json()["run"]["sources"]["1"]
+    run = response.json()["run"]
+    citation_path = f'{path}/citations/prompt/{run["id"]}/1'
+    cited = run["sources"]["1"]
+    assert client.get(citation_path).json()["state"] == "pinned"
     assert cited["capture_version"] == original
     assert cited["locator"] == "Baseline"
     upstream = b"# Revised Baseline\nThe new figure is 55 tonnes."
     revised = capture()
     upstream = b"# Revised Baseline\nThe new figure is 60 tonnes."
     assert revised != capture()
+    historical = client.get(citation_path).json()
+    assert historical["state"] == "superseded"
+    assert historical["capture_version"] == original
+    assert historical["locator"] == "Baseline"
+    assert "42 tonnes" in historical["excerpt"]
+    assert historical["original_url"] == url
+    assert historical.pop("findings") == [
+        {"text": "The baseline was 42 tonnes.", "references": [1]},
+    ]
+    assert client.get(f"{path}/citations", params={"q": "42 tonnes"}).json() == [historical]
+    assert client.get(f"{path}/citations", params={"q": "55 tonnes"}).json() == []
     from app.routes.administration import _collection
     from app.services.research_passages import PASSAGES
     passage = uuid4().hex
@@ -1329,7 +1343,128 @@ def test_url_capture_citation_survives_changes_and_retention(monkeypatch):
     assert stored["original_url"] == url and stored["resolved_url"] == resolved_url
     assert [row["locator"] for row in stored["passages"]] == ["Baseline", "Implications"]
     assert b"42 tonnes" in client.get(original_path, params={"download": True}).content
+    assert client.get(citation_path).json()["capture_version"] == original
     assert client.delete(original_path).status_code == 409
+
+
+def test_shared_capture_revision_preserves_history_until_withdrawal(monkeypatch):
+    from app.routes.administration import _collection
+    from app.routes.research import _key
+    from app.routes.research_workspaces import PROMPT_RUNS, _attach_source, Attachment
+    from app.services import source_reader
+
+    token = uuid4().hex
+    owner = User(id=f"owner-{token}", username="owner", email="owner@example.test")
+    reviewer = User(id=f"reviewer-{token}", username="reviewer", email="reviewer@example.test")
+    user = owner
+    db = db_client.db
+    monkeypatch.setitem(app.dependency_overrides, get_db, lambda: db)
+    monkeypatch.setitem(app.dependency_overrides, get_current_active_user, lambda: user)
+    client = TestClient(app)
+    workspace = client.post("/api/v1/research/workspaces", json={"title": "Shared revision"}).json()["id"]
+    endpoint = f"/api/v1/research/workspaces/{workspace}"
+    _collection(db, "research_workspace_access").insert({
+        "_key": _key(workspace, reviewer.id), "workspace_id": workspace, "subject_id": reviewer.id, "role": "viewer",
+    })
+    url = f"https://example.test/{token}/record"
+
+    def share(text):
+        monkeypatch.setattr(source_reader, "capture_source", lambda *args, **kwargs: source_reader.SourceCapture(
+            url, "text/plain", text.encode(), text, source_reader.section_passages(text, "Web page"),
+        ))
+        response = client.post(f"{endpoint}/source-captures", data={"title": "Study", "url": url, "public": "true"})
+        assert response.status_code == 201, response.text
+        capture = response.json()
+        _attach_source(workspace, Attachment(source_id=capture["source_id"], audience="workspace",
+                                             excerpt=text, locator="Section 2"), db, owner, capture["capture_version"])
+        return _collection(db, "research_attachments").get(_key(workspace, capture["source_id"], "workspace", ""))
+
+    original = share("Original study reported 42.")
+    run_id = uuid4().hex
+    _collection(db, PROMPT_RUNS).insert({
+        "_key": run_id, "workspace_id": workspace, "owner_id": reviewer.id,
+        "sources": {"1": {**original, "title": "Study", "url": url}},
+    })
+    original_capture = f'{endpoint}/source-captures/{original["capture_version"]}'
+    citation = f"{endpoint}/citations/prompt/{run_id}/1"
+    user = reviewer
+    assert client.get(citation).json()["state"] == "pinned"
+    user = owner
+    revised = share("Revised study reported 55.")
+    assert revised["capture_version"] != original["capture_version"]
+    user = reviewer
+    assert client.get(citation).json()["state"] == "superseded"
+    assert client.get(citation).json()["excerpt"] == "Original study reported 42."
+    assert b"reported 42" in client.get(original_capture, params={"download": True}).content
+    user = owner
+    assert client.delete(f'{endpoint}/attachments/{original["source_id"]}/share').status_code == 200
+    share("Revised study reported 55.")
+    user = reviewer
+    assert client.get(citation).status_code == 404
+    assert client.get(original_capture).status_code == 404
+    assert client.get(f"{endpoint}/citations").json() == []
+
+
+def test_lineage_relationships_and_export_follow_visibility(monkeypatch):
+    from app.routes.administration import _collection
+    from app.routes.research import _key
+    from app.routes.research_workspaces import PROMPT_RUNS
+
+    token = uuid4().hex
+    owner = User(id=f"owner-{token}", username="owner", email="owner@example.test")
+    reviewer = User(id=f"reviewer-{token}", username="reviewer", email="reviewer@example.test")
+    user = owner
+    db = db_client.db
+    monkeypatch.setitem(app.dependency_overrides, get_db, lambda: db)
+    monkeypatch.setitem(app.dependency_overrides, get_current_active_user, lambda: user)
+    client = TestClient(app)
+    root = "/api/v1/research"
+    workspace = client.post(f"{root}/workspaces", json={"title": "Citation authorization"}).json()["id"]
+    endpoint = f"{root}/workspaces/{workspace}"
+    _collection(db, "research_workspace_access").insert({
+        "_key": _key(workspace, reviewer.id), "workspace_id": workspace, "subject_id": reviewer.id, "role": "viewer",
+    })
+
+    def attach(name, visibility="shared"):
+        source = client.post(f"{root}/sources", json={
+            "title": name, "url": f"https://example.test/{token}/{name}", "visibility": visibility,
+        }).json()["id"]
+        response = client.put(f"{endpoint}/attachments", json={
+            "source_id": source, "audience": "workspace" if visibility == "shared" else "personal",
+            "excerpt": f"{name} sensitive passage", "locator": "Section 1",
+        })
+        assert response.status_code == 200, response.text
+        return source
+
+    direct, repeated, private = attach("Direct"), attach("Repeated"), attach("Private", "private")
+    relationships = f"{endpoint}/source-relationships"
+    edge = {"source_id": repeated, "related_source_id": direct, "kind": "syndicated_from"}
+    stored = client.put(relationships, json=edge)
+    assert stored.status_code == 200, stored.text
+    assert client.put(relationships, json=edge).json() == stored.json()
+    assert client.put(relationships, json=edge | {"source_id": private}).status_code == 404
+    attachment = _collection(db, "research_attachments").get(_key(workspace, direct, "workspace", ""))
+    run_id = uuid4().hex
+    _collection(db, PROMPT_RUNS).insert({
+        "_key": run_id, "workspace_id": workspace, "owner_id": reviewer.id,
+        "sources": {"1": {"title": "Direct", "source_id": direct, "excerpt": attachment["excerpt"],
+                          "audience": "workspace", "evidence_version": attachment["evidence_version"]}},
+    })
+    citations = f"{endpoint}/citations"
+    historical = f"{citations}/prompt/{run_id}/1"
+    assert client.get(historical).status_code == 404
+    user = reviewer
+    assert client.put(relationships, json=edge).status_code in (403, 404)
+    assert client.get(relationships).json() == [stored.json()]
+    assert client.get(historical).json()["excerpt"] == "Direct sensitive passage"
+    assert [item["source_id"] for item in client.get(citations).json()] == [direct]
+    user = owner
+    revoked = client.delete(f"{endpoint}/attachments/{direct}/share")
+    assert revoked.status_code == 200, revoked.text
+    user = reviewer
+    assert client.get(historical).status_code == 404
+    assert client.get(citations, params={"q": "sensitive passage"}).json() == []
+    assert client.get(relationships).json() == []
 
 
 def test_pdf_passages_preserve_physical_page_number():
