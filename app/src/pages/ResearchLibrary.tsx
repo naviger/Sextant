@@ -1,4 +1,5 @@
 import { FormEvent, useEffect, useState } from 'react'
+import { Link, useSearchParams } from 'react-router-dom'
 import { CreateDialog } from '../components/CreateDialog'
 import { MainMenu } from '../components/MainMenu'
 import { PageFrame } from '../components/PageFrame'
@@ -25,9 +26,12 @@ function errorMessage(error: unknown) {
 
 export function ResearchLibrary() {
   const [workspaces, setWorkspaces] = useState<WorkspaceOption[]>([])
-  const [selected, setSelected] = useState('')
+  const [params, setParams] = useSearchParams()
+  const selected = params.get('workspace') ?? ''
+  const sourceLink = params.get('source')
+  const linkedAudience = params.get('audience')
   const [workspace, setWorkspace] = useState<Workspace>()
-  const [section, setSection] = useState<Section>('overview')
+  const [section, setSection] = useState<Section>(sourceLink ? 'sources' : 'overview')
   const [query, setQuery] = useState('')
   const [filter, setFilter] = useState('all')
   const [sources, setSources] = useState<Source[]>([])
@@ -51,6 +55,8 @@ export function ResearchLibrary() {
   const path = `${root}/workspaces/${selected}`
   const manager = current?.role === 'owner' || current?.role === 'manager'
   const contributor = manager || current?.role === 'contributor'
+  const linkedAttachment = sourceLink && current?.attachments.find((item) =>
+    item.source_id === sourceLink && (!linkedAudience || item.audience === linkedAudience))
 
   useEffect(() => {
     let live = true
@@ -86,7 +92,7 @@ export function ResearchLibrary() {
   }, [query, filter, revision])
 
   function choose(id: string) {
-    setSelected(id)
+    setParams(id ? { workspace: id } : {})
     setSection(id ? 'overview' : 'sources')
     setSource(undefined)
     setOriginal(undefined)
@@ -233,6 +239,19 @@ export function ResearchLibrary() {
             <ResearchWorkspaceAccess key={selected} path={path} owner={current.role === 'owner'}
               organizationId={current.organization_id} onOrganizationChange={reloadWorkspace} />
           )}
+          {current && sourceLink && (
+            <section className="space-y-2 rounded-xl border bg-white p-4" aria-label="Linked evidence">
+              <h2 className="font-semibold">{linkedAttachment ? linkedAttachment.title : 'Source unavailable'}</h2>
+              {linkedAttachment ? (
+                <>
+                  {linkedAttachment.locator && <p className="text-sm">{linkedAttachment.locator}</p>}
+                  {linkedAttachment.excerpt && <p className="whitespace-pre-wrap break-words">{linkedAttachment.excerpt}</p>}
+                  {linkedAttachment.url && <a className="text-sky-800 underline" href={linkedAttachment.url}
+                    target="_blank" rel="noreferrer">Open original</a>}
+                </>
+              ) : <p role="alert">This evidence is unavailable to your account in this workspace.</p>}
+            </section>
+          )}
           {(!selected || (current && section === 'sources')) && (
             <div className="grid items-start gap-4 xl:grid-cols-2">
               <section className="min-w-0 space-y-3 rounded-xl border bg-white p-4">
@@ -305,6 +324,9 @@ export function ResearchLibrary() {
                         {item.locator && <p className="text-sm">{item.locator}</p>}
                         {item.read_error && <p className="text-sm">{item.read_error}</p>}
                         <div className="flex flex-wrap items-center gap-2">
+                          <Link className="text-sky-800 underline" to={{ search: new URLSearchParams({
+                            workspace: selected, source: item.source_id, audience: item.audience,
+                          }).toString() }} aria-label={`Open evidence ${item.title}`}>Open evidence</Link>
                           {item.capture_version && <button type="button" disabled={busy} className="button-secondary"
                             onClick={() => void act(async () => {
                               const { data } = await getApiInstance().get<NonNullable<typeof capture>>(`${path}/source-captures/${item.capture_version}`)
