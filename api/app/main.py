@@ -1,3 +1,4 @@
+import asyncio
 import os
 from fastapi import FastAPI
 from fastapi import Request
@@ -12,7 +13,8 @@ from datetime import datetime
 from app.core.config import settings
 from app.core.database import db_client
 from app.core.security import decode_token
-from app.routes import users, health, administration
+from app.routes import users, health, administration, research, research_models, research_workspaces
+from app.services import research_passages, research_schedule
 
 # Configure logging
 logging.basicConfig(
@@ -37,11 +39,19 @@ async def lifespan(app: FastAPI):
         if settings.ENVIRONMENT == "production":
             raise
     
-    yield
-    
-    # Shutdown
-    logger.info("Shutting down Sextant API")
-    db_client.close()
+    stop = asyncio.Event()
+    workers = [
+        asyncio.create_task(research_schedule.worker(db_client, stop)),
+        asyncio.create_task(research_passages.worker(db_client, stop)),
+    ]
+    try:
+        yield
+    finally:
+        stop.set()
+        await asyncio.gather(*workers)
+        logger.info("Shutting down Sextant API")
+        db_client.close()
+
 
 
 # Create FastAPI application
@@ -135,6 +145,9 @@ app.add_middleware(
 app.include_router(health.router)
 app.include_router(users.router)
 app.include_router(administration.router)
+app.include_router(research.router)
+app.include_router(research_models.router)
+app.include_router(research_workspaces.router)
 
 
 @app.get("/")
