@@ -3,6 +3,7 @@ import { Link, useSearchParams } from 'react-router-dom'
 import { CreateDialog } from '../components/CreateDialog'
 import { MainMenu } from '../components/MainMenu'
 import { PageFrame } from '../components/PageFrame'
+import { ResearchLineage } from '../components/ResearchLineage'
 import { ResearchWorkspaceAccess } from '../components/ResearchWorkspaceAccess'
 import { getApiInstance } from '../services/api'
 
@@ -17,7 +18,7 @@ type Workspace = WorkspaceOption & {
   scope: string; role: 'owner' | 'manager' | 'contributor' | 'viewer'; organization_id: string | null; attachments: Attachment[]
 }
 type Dialog = 'workspace' | 'source' | 'capture'
-type Section = 'overview' | 'sources' | 'access'
+type Section = 'overview' | 'sources' | 'citations' | 'access'
 
 function errorMessage(error: unknown) {
   const detail = (error as { response?: { data?: { detail?: unknown } } }).response?.data?.detail
@@ -192,7 +193,7 @@ export function ResearchLibrary() {
   }
 
   const tabs: { id: Section; label: string }[] = current ? [
-    { id: 'overview', label: 'Overview' }, { id: 'sources', label: 'Sources' },
+    { id: 'overview', label: 'Overview' }, { id: 'sources', label: 'Sources' }, { id: 'citations', label: 'Citations' },
     ...(manager ? [{ id: 'access' as const, label: 'Access' }] : []),
   ] : []
 
@@ -235,6 +236,8 @@ export function ResearchLibrary() {
               <button type="button" className="button-secondary" onClick={() => setSection('sources')}>Browse workspace sources</button>
             </section>
           )}
+          {current && section === 'citations' && <ResearchLineage key={selected} path={path}
+            sources={current.attachments} contributor={contributor} onReuse={reloadWorkspace} />}
           {current && section === 'access' && manager && (
             <ResearchWorkspaceAccess key={selected} path={path} owner={current.role === 'owner'}
               organizationId={current.organization_id} onOrganizationChange={reloadWorkspace} />

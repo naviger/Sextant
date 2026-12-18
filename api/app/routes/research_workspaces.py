@@ -215,7 +215,7 @@ def _details(db, doc: dict, user: User, role: MembershipRole) -> dict:
     }
 
 
-def _attachments(db, workspace: dict, user: User) -> list[dict]:
+def _attachments(db, workspace: dict, user: User, *, lineage: bool = False) -> list[dict]:
     _collection(db, "research_attachments")
     rows = db.aql.execute("""
         FOR item IN research_attachments
@@ -239,6 +239,7 @@ def _attachments(db, workspace: dict, user: User) -> list[dict]:
             "capture_version": row.get("capture_version"),
             "audience": row.get("audience", "personal"),
             "evidence_version": row.get("evidence_version"),
+            **({"_prior_captures": row.get("prior_captures", [])} if lineage else {}),
         })
     return results
 
@@ -271,16 +272,26 @@ def create_workspace(payload: WorkspaceCreate, db=Depends(get_db), user: User = 
 def get_workspace(workspace_id: WorkspaceId, db=Depends(get_db), user: User = Depends(get_current_active_user)):
     doc, role = workspace_access(db, workspace_id, user.id)
     details = _details(db, doc, user, role)
-    attachments = _attachments(db, doc, user)
+    attachments = _attachments(db, doc, user, lineage=True)
     if details["analysis"] and not _analysis_visible(details["analysis"], attachments):
         details["analysis"] = None
-    return details | {"attachments": attachments}
+    return details | {"attachments": [{key: value for key, value in item.items() if key != "_prior_captures"}
+                                     for item in attachments]}
 
 
 def _analysis_visible(analysis: dict, attachments: list[dict]) -> bool:
-    shared_versions = {item["evidence_version"] for item in attachments if item["audience"] == "workspace"}
-    return all(source.get("audience") != "workspace" or source.get("evidence_version") in shared_versions
-               for source in analysis["sources"].values())
+    shared = [item for item in attachments if item["audience"] == "workspace"]
+    versions = {(item["source_id"], item["evidence_version"]) for item in shared}
+    historical = {
+        (item["source_id"], prior["evidence_version"], prior["capture_version"])
+        for item in shared for prior in item.get("_prior_captures", [])
+    }
+    return all(
+        source.get("audience") != "workspace"
+        or (source.get("source_id"), source.get("evidence_version")) in versions
+        or (source.get("source_id"), source.get("evidence_version"), source.get("capture_version")) in historical
+        for source in analysis["sources"].values()
+    )
 
 
 @router.put("/workspaces/{workspace_id}/context")
@@ -333,11 +344,10 @@ def _attach_source(workspace_id, payload, db, user, capture_version=None):
                     fields["excerpt"] = existing["excerpt"]
                     fields["locator"] = existing["locator"]
     workspace_access(db, workspace_id, user.id, "contributor" if is_shared else "viewer")
-    version = (
-        existing.get("evidence_version")
-        if existing and existing["excerpt"] == fields["excerpt"] and existing["locator"] == fields["locator"]
-        else None
-    ) or uuid4().hex
+    unchanged = (existing and existing["excerpt"] == fields["excerpt"]
+                 and existing["locator"] == fields["locator"]
+                 and (not capture_version or existing.get("capture_version") == capture_version))
+    version = (existing.get("evidence_version") if unchanged else None) or uuid4().hex
     capture_version = capture_version or (
         existing.get("capture_version") if existing and version == existing.get("evidence_version") else None
     )
@@ -349,9 +359,17 @@ def _attach_source(workspace_id, payload, db, user, capture_version=None):
         _collection(db, "research_source_captures")
         txn = db.begin_transaction(exclusive=["research_source_captures", "research_attachments"])
         try:
-            if not txn.collection("research_source_captures").has(capture_version):
+            capture = txn.collection("research_source_captures").get(capture_version)
+            if not capture or capture["workspace_id"] != workspace_id or capture["source_id"] != payload.source_id:
                 raise HTTPException(409, "The original capture is unavailable. Capture the source again.")
-            txn.collection("research_attachments").insert(record, overwrite_mode="replace")
+            transaction_attachments = txn.collection("research_attachments")
+            current = transaction_attachments.get(key) if is_shared else None
+            if current and current.get("capture_version"):
+                previous = current.get("prior_captures", [])
+                if current.get("evidence_version") and current["evidence_version"] != version:
+                    previous.append({field: current[field] for field in ("capture_version", "evidence_version")})
+                record["prior_captures"] = previous
+            transaction_attachments.insert(record, overwrite_mode="replace")
             txn.commit_transaction()
         except Exception:
             txn.abort_transaction()
@@ -473,7 +491,9 @@ def _read_capture(db, workspace_id, version, user):
         raise HTTPException(404, "Source capture not found.")
     if capture["owner_id"] != user.id:
         attachment = _collection(db, "research_attachments").get(_key(workspace_id, capture["source_id"], "workspace", ""))
-        if not attachment or attachment.get("capture_version") != version:
+        if not attachment or (attachment.get("capture_version") != version
+                              and not any(prior["capture_version"] == version
+                                          for prior in attachment.get("prior_captures", []))):
             raise HTTPException(404, "Source capture not found.")
     _read_source(db, capture["source_id"], user)
     return capture
@@ -961,7 +981,7 @@ def conversation(
 ):
     workspace, _ = workspace_access(db, workspace_id, user.id)
     _require_chat(db, workspace_id, user.id, chat_id)
-    attachments = _attachments(db, workspace, user)
+    attachments = _attachments(db, workspace, user, lineage=True)
     turns = []
     for category, collection in (("search", research_schedule.RUNS), ("prompt", PROMPT_RUNS)):
         rows = _recent_runs(db, collection, workspace_id, user.id, chat_id, 30)
@@ -1007,7 +1027,7 @@ def propose_strategy(
     run = _collection(db, collection).get(payload.run_id)
     if not run or run["workspace_id"] != workspace_id or run["owner_id"] != user.id:
         raise HTTPException(404, "Research response not found.")
-    if payload.kind == "prompt" and not _analysis_visible(run, _attachments(db, workspace, user)):
+    if payload.kind == "prompt" and not _analysis_visible(run, _attachments(db, workspace, user, lineage=True)):
         raise HTTPException(404, "Research response is no longer available.")
     candidates = run.get("proposals", [])
     if payload.index >= len(candidates):
@@ -1467,7 +1487,7 @@ REFERENCE_ITEMS = "research_reference_items"
 class ReferenceTarget(BaseModel):
     run_id: WorkspaceId
     kind: Literal["search", "prompt"]
-    number: int = Field(ge=1, le=20)
+    number: int = Field(ge=1)
 
 
 class ReferenceAction(ReferenceTarget):
@@ -1511,22 +1531,170 @@ def reference_recipients(workspace_id: WorkspaceId, q: str = Query(default="", m
     ]}
 
 
-def _read_reference(db, workspace, user, payload: ReferenceTarget):
-    workspace_id = workspace["_key"]
+def _reference_run(db, workspace, user, payload: ReferenceTarget):
     collection = research_schedule.RUNS if payload.kind == "search" else PROMPT_RUNS
     run = _collection(db, collection).get(payload.run_id)
-    if not run or run["workspace_id"] != workspace_id or run["owner_id"] != user.id:
+    if not run or run["workspace_id"] != workspace["_key"] or run["owner_id"] != user.id:
         raise HTTPException(404, "Research response not found.")
-    if payload.kind == "search":
-        reference = next((item for index, item in enumerate(run["results"], 1)
-                          if item.get("number", index) == payload.number), None)
-    else:
-        if not _analysis_visible(run, _attachments(db, workspace, user)):
-            raise HTTPException(404, "Research response is no longer available.")
-        reference = run["sources"].get(str(payload.number))
+    if payload.kind == "prompt" and not _analysis_visible(run, _attachments(db, workspace, user, lineage=True)):
+        raise HTTPException(404, "Research response is no longer available.")
+    return run
+
+
+def _run_references(run, kind):
+    if kind == "prompt":
+        return {int(number): reference for number, reference in (run.get("sources") or {}).items()}
+    return {item.get("number", index): item for index, item in enumerate(run.get("results", []), 1)}
+
+
+def _read_reference(db, workspace, user, payload: ReferenceTarget):
+    run = _reference_run(db, workspace, user, payload)
+    reference = _run_references(run, payload.kind).get(payload.number)
     if not reference:
         raise HTTPException(404, "Reference not found.")
     return reference
+
+
+def _citation_lineage(db, workspace, user, target, reference):
+    source_id = reference.get("source_id")
+    version = reference.get("capture_version")
+    capture = None
+    if source_id:
+        _read_source(db, source_id, user)
+    if version:
+        capture = _read_capture(db, workspace["_key"], version, user)
+        if source_id and capture["source_id"] != source_id:
+            raise HTTPException(404, "Reference not found.")
+    state = "unversioned"
+    if capture and capture["owner_id"] == user.id:
+        latest = next(db.aql.execute("""
+            FOR item IN research_source_captures
+                FILTER item.workspace_id == @workspace AND item.source_id == @source
+                    AND item.owner_id == @owner AND item.captured_at > @captured_at
+                LIMIT 1
+                RETURN true
+        """, bind_vars={"workspace": workspace["_key"], "source": capture["source_id"],
+                        "owner": user.id, "captured_at": capture["captured_at"]}), None)
+        state = "superseded" if latest else "pinned"
+    elif capture:
+        attachment = _collection(db, "research_attachments").get(
+            _key(workspace["_key"], capture["source_id"], "workspace", ""))
+        state = "superseded" if attachment and attachment.get("capture_version") != version else "pinned"
+    return target.model_dump() | {
+        "state": state, "source_id": source_id, "capture_version": version,
+        "title": reference.get("title"), "locator": reference.get("locator"),
+        "excerpt": reference.get("excerpt"),
+        "original_url": capture.get("original_url") if capture else reference.get("url"),
+    }
+
+
+@router.get("/workspaces/{workspace_id}/citations/{kind}/{run_id}/{number}")
+def resolve_workspace_citation(workspace_id: WorkspaceId, kind: Literal["search", "prompt"],
+                               run_id: WorkspaceId, number: Annotated[int, Field(ge=1)], response: Response,
+                               db=Depends(get_db), user: User = Depends(get_current_active_user)):
+    workspace, _ = workspace_access(db, workspace_id, user.id)
+    target = ReferenceTarget(run_id=run_id, kind=kind, number=number)
+    run = _reference_run(db, workspace, user, target)
+    references = _run_references(run, kind)
+    if number not in references:
+        raise HTTPException(404, "Reference not found.")
+    citation = _citation_lineage(db, workspace, user, target, references[number])
+    findings = run.get("findings" if kind == "prompt" else "synthesis") or []
+    related = []
+    for finding in findings:
+        numbers = finding.get("evidence") or finding.get("sources") or []
+        if number not in numbers or any(value not in references for value in numbers):
+            continue
+        try:
+            for value in set(numbers) - {number}:
+                _citation_lineage(db, workspace, user, target.model_copy(update={"number": value}), references[value])
+        except HTTPException as exc:
+            if exc.status_code != 404:
+                raise
+            continue
+        related.append({"text": finding["text"], "references": numbers})
+    response.headers["Cache-Control"] = "no-store"
+    return citation | {"completed_at": run.get("completed_at"), "findings": related}
+
+
+@router.get("/workspaces/{workspace_id}/citations")
+def search_workspace_citations(workspace_id: WorkspaceId, response: Response, q: str = Query(default="", max_length=200),
+                               db=Depends(get_db), user: User = Depends(get_current_active_user)):
+    workspace, _ = workspace_access(db, workspace_id, user.id)
+    attachments = _attachments(db, workspace, user, lineage=True)
+    response.headers["Cache-Control"] = "no-store"
+    query = q.strip().casefold()
+    citations = []
+    for kind, name in (("prompt", PROMPT_RUNS), ("search", research_schedule.RUNS)):
+        _collection(db, name)
+        runs = db.aql.execute("""
+            FOR run IN @@runs
+                FILTER run.workspace_id == @workspace AND run.owner_id == @owner
+                SORT run.completed_at DESC, run._key DESC
+                RETURN run
+        """, bind_vars={"@runs": name, "workspace": workspace_id, "owner": user.id})
+        for run in runs:
+            if kind == "prompt" and not _analysis_visible(run, attachments):
+                continue
+            for number, reference in _run_references(run, kind).items():
+                target = ReferenceTarget(kind=kind, run_id=run["_key"], number=number)
+                try:
+                    citation = _citation_lineage(db, workspace, user, target, reference)
+                except HTTPException as exc:
+                    if exc.status_code != 404:
+                        raise
+                    continue
+                if query and not any(query in str(citation[field] or "").casefold()
+                                     for field in ("title", "locator", "excerpt", "original_url")):
+                    continue
+                citations.append(citation | {"completed_at": run.get("completed_at")})
+                if len(citations) >= 100:
+                    return citations
+    return citations
+
+
+RELATIONSHIPS = "research_source_relationships"
+
+
+class SourceRelationship(BaseModel):
+    source_id: SourceId
+    related_source_id: SourceId
+    kind: Literal["syndicated_from", "references", "revises", "corroborates"]
+
+
+def _shared_source_ids(db, workspace, user):
+    return {item["source_id"] for item in _attachments(db, workspace, user) if item["audience"] == "workspace"}
+
+
+@router.put("/workspaces/{workspace_id}/source-relationships")
+def save_source_relationship(workspace_id: WorkspaceId, payload: SourceRelationship,
+                             db=Depends(get_db), user: User = Depends(get_current_active_user)):
+    workspace, _ = workspace_access(db, workspace_id, user.id, "contributor")
+    if payload.source_id == payload.related_source_id:
+        raise HTTPException(422, "Choose two different sources.")
+    allowed = _shared_source_ids(db, workspace, user)
+    if not {payload.source_id, payload.related_source_id} <= allowed:
+        raise HTTPException(404, "Workspace evidence not found.")
+    fields = payload.model_dump()
+    key = _key(workspace_id, payload.source_id, payload.kind, payload.related_source_id)
+    _collection(db, RELATIONSHIPS).insert({"_key": key, "workspace_id": workspace_id, **fields},
+                                          overwrite_mode="ignore")
+    return {"id": key, **fields}
+
+
+@router.get("/workspaces/{workspace_id}/source-relationships")
+def list_source_relationships(workspace_id: WorkspaceId, db=Depends(get_db),
+                              user: User = Depends(get_current_active_user)):
+    workspace, _ = workspace_access(db, workspace_id, user.id)
+    allowed = sorted(_shared_source_ids(db, workspace, user))
+    _collection(db, RELATIONSHIPS)
+    return list(db.aql.execute("""
+        FOR edge IN research_source_relationships
+            FILTER edge.workspace_id == @workspace
+                AND edge.source_id IN @allowed AND edge.related_source_id IN @allowed
+            SORT edge._key
+            RETURN KEEP(MERGE(edge, {id: edge._key}), "id", "source_id", "related_source_id", "kind")
+    """, bind_vars={"workspace": workspace_id, "allowed": allowed}))
 
 
 class SourceAssessment(ReferenceTarget):
@@ -1593,6 +1761,7 @@ def save_reference_evidence(workspace_id: WorkspaceId, payload: ReferenceTarget,
                             db=Depends(get_db), user: User = Depends(get_current_active_user)):
     workspace, _ = workspace_access(db, workspace_id, user.id, "contributor")
     reference = _read_reference(db, workspace, user, payload)
+    _citation_lineage(db, workspace, user, payload, reference)
     source_id = reference.get("source_id")
     if source_id:
         source = _read_source(db, source_id, user)
